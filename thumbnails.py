@@ -18,10 +18,10 @@ class ThumbnailWorker(QThread):
     """Gera miniaturas em segundo plano para não travar a interface"""
     thumbnail_ready = pyqtSignal(int, QPixmap)
 
-    def __init__(self, doc, total_pages, target_width=120):
+    def __init__(self, doc, pages, target_width=120):
         super().__init__()
         self.doc = doc
-        self.total_pages = total_pages
+        self.pages = pages
         self.target_width = target_width
         self._is_cancelled = False
 
@@ -29,7 +29,7 @@ class ThumbnailWorker(QThread):
         self._is_cancelled = True
 
     def run(self):
-        for page_idx in range(self.total_pages):
+        for page_idx in self.pages:
             if self._is_cancelled:
                 break
             try:
@@ -54,6 +54,7 @@ class ThumbnailListWidget(QListWidget):
     exportPagePdfRequested = pyqtSignal(int)
     exportPageImageRequested = pyqtSignal(int)
     splitPagesRequested = pyqtSignal()
+    addTextPageRequested = pyqtSignal(int)
     importPdfRequested = pyqtSignal(int)
     importImageRequested = pyqtSignal(int)
     rotatePageRequested = pyqtSignal(int)
@@ -69,6 +70,7 @@ class ThumbnailListWidget(QListWidget):
         self.setSpacing(8)
         self.itemClicked.connect(self._on_item_clicked)
         self._worker = None
+        self._pending = set()  # páginas ainda sem miniatura atualizada
 
     def contextMenuEvent(self, event):
         item = self.itemAt(event.pos())
@@ -94,6 +96,9 @@ class ThumbnailListWidget(QListWidget):
 
         menu.addSeparator()
 
+        act_text_page = menu.addAction(f"✍️ Inserir Nova Página de Texto aqui...")
+        act_text_page.triggered.connect(lambda: self.addTextPageRequested.emit(page_idx + 1))
+
         act_imp_pdf = menu.addAction(f"➕ Inserir Páginas de PDF aqui...")
         act_imp_pdf.triggered.connect(lambda: self.importPdfRequested.emit(page_idx + 1))
 
@@ -110,11 +115,26 @@ class ThumbnailListWidget(QListWidget):
 
         menu.exec(event.globalPos())
 
-    def load_document(self, doc):
+    def pause(self):
+        """Para a geração em segundo plano (obrigatório antes de alterar o documento)"""
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait()
 
+    def refresh_page(self, doc, page_idx):
+        """Atualiza a miniatura de uma página e retoma as que ficaram por gerar"""
+        self.pause()
+        self._pending.add(page_idx)
+        rest = sorted(p for p in self._pending if p != page_idx)
+        self._start_worker(doc, [page_idx] + rest)
+
+    def _start_worker(self, doc, pages):
+        self._worker = ThumbnailWorker(doc, pages, target_width=110)
+        self._worker.thumbnail_ready.connect(self._on_thumbnail_ready)
+        self._worker.start()
+
+    def load_document(self, doc):
+        self.pause()
         self.clear()
         total_pages = len(doc)
 
@@ -126,11 +146,11 @@ class ThumbnailListWidget(QListWidget):
             self.addItem(item)
 
         # Inicia renderização em background
-        self._worker = ThumbnailWorker(doc, total_pages, target_width=110)
-        self._worker.thumbnail_ready.connect(self._on_thumbnail_ready)
-        self._worker.start()
+        self._pending = set(range(total_pages))
+        self._start_worker(doc, list(range(total_pages)))
 
     def _on_thumbnail_ready(self, page_idx, pixmap):
+        self._pending.discard(page_idx)
         if page_idx < self.count():
             item = self.item(page_idx)
             item.setIcon(QIcon(pixmap))
@@ -193,6 +213,7 @@ class SidebarWidget(QWidget):
     exportPagePdfRequested = pyqtSignal(int)
     exportPageImageRequested = pyqtSignal(int)
     splitPagesRequested = pyqtSignal()
+    addTextPageRequested = pyqtSignal(int)
     importPdfRequested = pyqtSignal(int)
     importImageRequested = pyqtSignal(int)
     rotatePageRequested = pyqtSignal(int)
@@ -209,6 +230,7 @@ class SidebarWidget(QWidget):
         self.thumbnail_list.exportPagePdfRequested.connect(self.exportPagePdfRequested)
         self.thumbnail_list.exportPageImageRequested.connect(self.exportPageImageRequested)
         self.thumbnail_list.splitPagesRequested.connect(self.splitPagesRequested)
+        self.thumbnail_list.addTextPageRequested.connect(self.addTextPageRequested)
         self.thumbnail_list.importPdfRequested.connect(self.importPdfRequested)
         self.thumbnail_list.importImageRequested.connect(self.importImageRequested)
         self.thumbnail_list.rotatePageRequested.connect(self.rotatePageRequested)

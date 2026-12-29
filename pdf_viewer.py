@@ -6,6 +6,8 @@ import sys
 sys.modules['pymupdf.layout'] = None
 
 import os
+from contextlib import contextmanager
+
 import pymupdf
 from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, pyqtSignal, QSize
 from PyQt6.QtGui import (
@@ -13,10 +15,74 @@ from PyQt6.QtGui import (
     QCursor
 )
 from PyQt6.QtWidgets import (
-    QWidget, QScrollArea, QMenu, QApplication, QMessageBox, QFileDialog
+    QWidget, QScrollArea, QMenu, QApplication, QMessageBox, QFileDialog, QLineEdit
 )
 
 from dialogs import TextEditDialog
+from text_editing import get_editable_lines, replace_line_text
+
+
+class InlineLineEditor(QLineEdit):
+    """Editor que aparece sobre a própria linha do PDF. Enter aplica, Esc cancela."""
+
+    def __init__(self, canvas, line, page_idx, screen_rect):
+        super().__init__(line.text, canvas)
+        self.canvas = canvas
+        self.line = line
+        self.page_idx = page_idx
+        self.original_text = line.text
+
+        style = line.main_char
+        name = style["font"].lower()
+        family = "Arial"
+        if style["flags"] & 8 or "courier" in name:
+            family = "Courier New"
+        elif "calibri" in name:
+            family = "Calibri"
+        elif "times" in name or (style["flags"] & 4 and "sans" not in name):
+            family = "Times New Roman"
+        pixels = max(10, round(style["size"] * canvas.viewer.zoom))
+        weight = "bold" if style["flags"] & 16 or "bold" in name else "normal"
+        self.setStyleSheet(
+            "QLineEdit { background: #ffffff; color: #0f172a; border: 2px solid #2563eb;"
+            f" border-radius: 2px; padding: 0px; margin: 0px; min-height: 0px;"
+            f" font-family: '{family}'; font-size: {pixels}px; font-weight: {weight};"
+            " selection-background-color: #2563eb; selection-color: #ffffff; }"
+        )
+        self.ensurePolished()
+        self._left = int(screen_rect.left()) - 4
+        self._height = max(int(screen_rect.height()) + 6, self.fontMetrics().height() + 6)
+        self._top = int(screen_rect.center().y() - self._height / 2)
+        self._min_width = max(80, int(screen_rect.width()) + 16)
+        self.textChanged.connect(self._fit_width)
+        self.returnPressed.connect(self.canvas.finish_inline_edit)
+        self._fit_width()
+
+    def _fit_width(self):
+        wanted = max(self._min_width, self.fontMetrics().horizontalAdvance(self.text()) + 24)
+        available = max(80, self.canvas.width() - self._left - 4)
+        self.setGeometry(self._left, self._top, min(wanted, available), self._height)
+
+    def event(self, event):
+        # Impede que atalhos da janela (ex.: Esc) sejam acionados durante a escrita
+        if event.type() == event.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.canvas.finish_inline_edit(commit=False)
+        else:
+            super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        # Menu de contexto ou troca de janela não terminam a edição
+        if event.reason() not in (
+            Qt.FocusReason.PopupFocusReason, Qt.FocusReason.ActiveWindowFocusReason
+        ):
+            self.canvas.finish_inline_edit()
 
 
 class PageCanvas(QWidget):
@@ -48,6 +114,81 @@ class PageCanvas(QWidget):
         # Panning com botão do meio
         self.panning = False
         self.pan_start = QPoint()
+
+        # Edição direta de linhas de texto
+        self.hover_line = None
+        self.inline_editor = None
+
+    def pdf_to_screen_rect(self, rect):
+        """Converte um retângulo do PDF (pontos) para a tela (pixels)"""
+        page_x = max(20, (self.width() - self.page_size.width()) // 2)
+        scale_x = self.page_size.width() / max(1.0, self.viewer.pdf_page_rect.width)
+        scale_y = self.page_size.height() / max(1.0, self.viewer.pdf_page_rect.height)
+        return QRectF(
+            page_x + rect.x0 * scale_x, 20 + rect.y0 * scale_y,
+            rect.width * scale_x, rect.height * scale_y
+        )
+
+    def get_line_at_point(self, point):
+        """Linha de texto original do PDF sob o cursor"""
+        pdf_pt = self.screen_to_pdf_point(point)
+        hits = [ln for ln in self.viewer.editable_lines() if ln.rect.contains(pdf_pt)]
+        # Linhas apertadas sobrepõem-se: escolhe a de centro mais próximo
+        return min(
+            hits, default=None,
+            key=lambda ln: abs((ln.rect.y0 + ln.rect.y1) / 2 - pdf_pt.y)
+            if ln.direction.x else abs((ln.rect.x0 + ln.rect.x1) / 2 - pdf_pt.x)
+        )
+
+    def start_inline_edit(self, line):
+        self.finish_inline_edit()
+        self.hover_line = None
+        self.inline_editor = InlineLineEditor(
+            self, line, self.viewer.current_page_idx, self.pdf_to_screen_rect(line.rect)
+        )
+        self.inline_editor.show()
+        self.inline_editor.setFocus()
+        self.viewer.statusMessage.emit("A editar: Enter aplica, Esc cancela, texto vazio apaga a linha.")
+        self.update()
+
+    def finish_inline_edit(self, commit=True):
+        """Fecha o editor de linha, aplicando (ou não) o que foi escrito"""
+        editor, self.inline_editor = self.inline_editor, None
+        if editor is None:
+            return
+        text = editor.text()
+        editor.hide()
+        editor.deleteLater()
+        self.setFocus()
+        if commit and text != editor.original_text:
+            self.viewer.edit_line(editor.page_idx, editor.line, text)
+
+    def _edit_at(self, point):
+        """Ferramenta Editar Texto: abre o editor adequado ao que está sob o cursor"""
+        annot = self.get_annot_at_point(point)
+        if annot and annot.type[1] == "FreeText":
+            self._on_edit_annot(annot)
+            return
+        if self.viewer.rotation:
+            self.viewer.statusMessage.emit(
+                "Reponha a rotação da visualização (Ctrl+Shift+R) para editar o texto."
+            )
+            return
+        line = self.get_line_at_point(point)
+        if line:
+            self.start_inline_edit(line)
+        elif not self.viewer.editable_lines():
+            self.viewer.statusMessage.emit(
+                "Esta página não tem texto editável (provavelmente é uma imagem digitalizada)."
+            )
+        else:
+            self.viewer.statusMessage.emit("Clique em cima de um texto para o editar.")
+
+    def leaveEvent(self, event):
+        if self.hover_line:
+            self.hover_line = None
+            self.update()
+        super().leaveEvent(event)
 
     def update_pixmap(self, pixmap, page_size):
         self.pixmap = pixmap
@@ -154,6 +295,12 @@ class PageCanvas(QWidget):
 
                 painter.drawRoundedRect(match_rect, 2, 2)
 
+        # Realce da linha que será editada
+        if self.hover_line and self.viewer.active_tool == "edit_text":
+            painter.setBrush(QBrush(QColor(37, 99, 235, 35)))
+            painter.setPen(QPen(QColor(37, 99, 235), 1))
+            painter.drawRect(self.pdf_to_screen_rect(self.hover_line.rect).adjusted(-2, -1, 2, 1))
+
         # Desenhar retângulo de seleção ou borracha
         if self.selecting and not self.selection_start.isNull() and not self.selection_end.isNull():
             sel_rect = QRect(self.selection_start, self.selection_end).normalized()
@@ -182,6 +329,11 @@ class PageCanvas(QWidget):
             page_rect = QRect(page_x, 20, self.page_size.width(), self.page_size.height())
 
             if not page_rect.contains(event.pos()):
+                return
+
+            # Ferramenta: Editar texto existente (CRUD: Update)
+            if self.viewer.active_tool == "edit_text":
+                self._edit_at(event.pos())
                 return
 
             # Ferramenta: Adicionar Novo Texto (CRUD: Create)
@@ -230,6 +382,12 @@ class PageCanvas(QWidget):
         else:
             page_x = max(20, (self.width() - self.page_size.width()) // 2)
             page_rect = QRect(page_x, 20, self.page_size.width(), self.page_size.height())
+            if self.viewer.active_tool == "edit_text" and not self.viewer.rotation:
+                line = self.get_line_at_point(event.pos()) if page_rect.contains(event.pos()) else None
+                if line is not self.hover_line:
+                    self.hover_line = line
+                    self.update()
+
             if page_rect.contains(event.pos()):
                 if self.viewer.active_tool == "eraser":
                     self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
@@ -329,6 +487,11 @@ class PageCanvas(QWidget):
             menu.addSeparator()
 
         # 3. Ações no local clicado
+        line = None if self.viewer.rotation or clicked_annot else self.get_line_at_point(event.pos())
+        if line:
+            edit_line_act = menu.addAction("✏️ Editar esta Linha de Texto")
+            edit_line_act.triggered.connect(lambda: self.start_inline_edit(line))
+
         add_text_act = menu.addAction("✍️ Adicionar Texto Aqui...")
         add_text_act.triggered.connect(lambda: self._on_add_text_here(pdf_pt))
 
@@ -346,8 +509,11 @@ class PageCanvas(QWidget):
     def _on_edit_annot(self, annot):
         """CRUD: Update de anotação FreeText existente"""
         current_text = annot.info.get("content", "")
-        # Obtém cores se disponíveis
-        dlg = TextEditDialog(initial_text=current_text, is_edit=True, parent=self)
+        size, color_name, fill_name = self.viewer.annot_text_style(annot)
+        dlg = TextEditDialog(
+            initial_text=current_text, initial_size=size, initial_color=color_name,
+            initial_fill=fill_name, is_edit=True, parent=self
+        )
         if dlg.exec() == TextEditDialog.DialogCode.Accepted:
             new_text, size, color, fill = dlg.get_data()
             self.viewer.edit_annot_text(annot, new_text, size, color, fill)
@@ -410,6 +576,11 @@ class PDFViewer(QScrollArea):
     selectionChanged = pyqtSignal(str)
     documentLoaded = pyqtSignal(int)
     documentModified = pyqtSignal()  # Notifica que o documento foi alterado
+    aboutToModify = pyqtSignal()     # Emitido antes de mexer no documento
+    documentReplaced = pyqtSignal()  # self.doc passou a ser outro objeto (desfazer/refazer)
+
+    MAX_UNDO_STEPS = 50
+    MAX_UNDO_BYTES = 300 * 1024 * 1024
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -421,12 +592,21 @@ class PDFViewer(QScrollArea):
         self.rotation = 0
         self.is_dark_theme = False
         self.page_filter = "normal"  # "normal", "sepia", "invert"
-        self.active_tool = "select"  # "select", "add_text", "eraser", "highlight", "insert_image"
+        self.active_tool = "select"  # "select", "add_text", "eraser", "highlight", "insert_image", "edit_text"
 
         self.current_page = None
         self.pdf_page_rect = pymupdf.Rect(0, 0, 100, 100)
         self.search_matches = []
         self.current_page_match_idx = -1
+        self._lines_cache = None
+
+        # Histórico: cada entrada guarda o documento completo de um momento
+        self._undo_stack = []
+        self._redo_stack = []
+        self._state_id = 0        # identifica o conteúdo atual
+        self._last_state_id = 0
+        self._saved_state_id = 0  # conteúdo que está gravado no disco
+        self.last_changed_page = 0
 
         self.canvas = PageCanvas(self)
         self.setWidget(self.canvas)
@@ -435,7 +615,9 @@ class PDFViewer(QScrollArea):
         self.setStyleSheet("border: none; background-color: #e5e7eb;")
 
     def set_tool(self, tool_name):
+        self.canvas.finish_inline_edit()
         self.active_tool = tool_name
+        self.canvas.hover_line = None
         self.statusMessage.emit(f"Ferramenta ativa: {tool_name}")
         self.canvas.update()
 
@@ -450,25 +632,176 @@ class PDFViewer(QScrollArea):
         self.documentLoaded.emit(self.total_pages)
         self.render_current_page()
 
+    # --- Desfazer / Refazer ---
+
+    @contextmanager
+    def _undoable(self, label, page_idx=None):
+        """Regista a alteração feita no bloco. Se falhar, repõe o documento como estava."""
+        self.canvas.finish_inline_edit()
+        self.aboutToModify.emit()
+        page = self.current_page_idx if page_idx is None else page_idx
+        before = self.doc.tobytes() if len(self.doc) else None
+        try:
+            yield
+        except Exception:
+            if before is not None:
+                self._swap_document(before, self.current_page_idx)
+            raise
+
+        self.last_changed_page = page
+        if before is not None:
+            self._undo_stack.append(
+                {"label": label, "data": before, "page": page, "state": self._state_id}
+            )
+        self._redo_stack.clear()
+        self._last_state_id += 1
+        self._state_id = self._last_state_id
+
+        while len(self._undo_stack) > 1 and (
+            len(self._undo_stack) > self.MAX_UNDO_STEPS
+            or sum(len(e["data"]) for e in self._undo_stack) > self.MAX_UNDO_BYTES
+        ):
+            self._undo_stack.pop(0)
+
+    def _swap_document(self, data, page_idx):
+        old_doc = self.doc
+        self.current_page = None
+        self._lines_cache = None
+        self.doc = pymupdf.open(stream=data, filetype="pdf")
+        self.total_pages = len(self.doc)
+        self.current_page_idx = max(0, min(page_idx, self.total_pages - 1))
+        self.search_matches = []
+        self.current_page_match_idx = -1
+        self.canvas.hover_line = None
+        self.canvas.selected_text = ""
+        self.canvas.selected_pdf_rect = None
+        self.documentReplaced.emit()
+        old_doc.close()
+        self.render_current_page()
+
+    def _travel(self, source, target, verb):
+        self.canvas.finish_inline_edit()
+        if not self.doc or not source:
+            return False
+        self.aboutToModify.emit()
+        entry = source.pop()
+        target.append({
+            "label": entry["label"], "data": self.doc.tobytes(),
+            "page": entry["page"], "state": self._state_id
+        })
+        self._state_id = entry["state"]
+        self.last_changed_page = entry["page"]
+        self._swap_document(entry["data"], entry["page"])
+        self.documentModified.emit()
+        self.statusMessage.emit(f"{verb}: {entry['label']}")
+        return True
+
+    def undo(self):
+        return self._travel(self._undo_stack, self._redo_stack, "Desfeito")
+
+    def redo(self):
+        return self._travel(self._redo_stack, self._undo_stack, "Refeito")
+
+    @property
+    def undo_label(self):
+        return self._undo_stack[-1]["label"] if self._undo_stack else None
+
+    @property
+    def redo_label(self):
+        return self._redo_stack[-1]["label"] if self._redo_stack else None
+
+    @property
+    def has_unsaved_changes(self):
+        return self._state_id != self._saved_state_id
+
+    def mark_saved(self):
+        self._saved_state_id = self._state_id
+
+    def mark_never_saved(self):
+        self._saved_state_id = None
+
+    def compact_bytes(self):
+        """
+        PDF final, limpo e comprimido. A limpeza é feita numa cópia porque
+        renumera os objetos internos e estragaria o documento ainda aberto.
+        """
+        with pymupdf.open(stream=self.doc.tobytes(), filetype="pdf") as clone:
+            return clone.tobytes(garbage=3, deflate=True)
+
+    # --- Edição direta do texto original ---
+
+    def editable_lines(self):
+        """Linhas de texto da página atual (calculadas só quando são precisas)"""
+        if self._lines_cache is None:
+            try:
+                self._lines_cache = get_editable_lines(self.current_page) if self.current_page else []
+            except Exception:
+                self._lines_cache = []
+        return self._lines_cache
+
+    def edit_line(self, page_idx, line, new_text):
+        """CRUD: Update - Altera uma linha do texto original mantendo o estilo"""
+        try:
+            with self._undoable("editar texto", page_idx):
+                fits = replace_line_text(self.doc.load_page(page_idx), line, new_text)
+        except Exception as e:
+            QMessageBox.warning(self, "Não foi possível editar", f"O texto não foi alterado:\n{e}")
+            return
+        self.documentModified.emit()
+        self.render_current_page()
+        self.statusMessage.emit(
+            "Texto alterado!" if fits
+            else "Texto alterado, mas passa da margem da página. Encurte-o ou use Ctrl+Z."
+        )
+
     # --- Operações CRUD de Edição de PDF ---
+
+    @staticmethod
+    def _text_box_size(text, fontsize):
+        lines = text.split("\n")
+        width = max(120.0, max(len(l) for l in lines) * fontsize * 0.6 + 20)
+        height = max(35.0, len(lines) * fontsize * 1.4 + 15)
+        return width, height
+
+    def annot_text_style(self, annot):
+        """Tamanho, nome da cor e nome do fundo de uma caixa de texto existente"""
+        size, color = 12, (0.0, 0.0, 0.0)
+        tokens = self.doc.xref_get_key(annot.xref, "DA")[1].split()
+        try:
+            if "Tf" in tokens:
+                size = float(tokens[tokens.index("Tf") - 1]) or 12
+            if "rg" in tokens:
+                i = tokens.index("rg")
+                color = tuple(float(t) for t in tokens[i - 3:i])
+        except ValueError:
+            pass
+
+        def closest(options, value, default):
+            if not value or len(value) != 3:
+                return default
+            colors = {name: rgb for name, rgb in options.items() if rgb}
+            return min(colors, key=lambda n: sum((a - b) ** 2 for a, b in zip(colors[n], value)))
+
+        fill = annot.colors.get("fill")
+        return (
+            size,
+            closest(TextEditDialog.COLOR_MAP, color, "Preto"),
+            closest(TextEditDialog.FILL_MAP, fill, "Transparente"),
+        )
 
     def add_text_at(self, pdf_point, text, fontsize=12, text_color=(0, 0, 0), fill_color=None):
         """CRUD: Create - Adiciona caixa de texto interativa no PDF"""
         if not self.current_page:
             return
 
-        # Calcula estimativa do retângulo necessário para o texto
-        lines = text.split("\n")
-        max_line_len = max(len(l) for l in lines) if lines else 10
-        width = max(120.0, max_line_len * fontsize * 0.6 + 20)
-        height = max(35.0, len(lines) * fontsize * 1.4 + 15)
-
+        width, height = self._text_box_size(text, fontsize)
         rect = pymupdf.Rect(pdf_point.x, pdf_point.y, pdf_point.x + width, pdf_point.y + height)
 
-        annot = self.current_page.add_freetext_annot(
-            rect, text, fontsize=fontsize, text_color=text_color, fill_color=fill_color
-        )
-        annot.update()
+        with self._undoable("adicionar texto"):
+            annot = self.current_page.add_freetext_annot(
+                rect, text, fontsize=fontsize, text_color=text_color, fill_color=fill_color
+            )
+            annot.update()
 
         self.documentModified.emit()
         self.render_current_page()
@@ -479,8 +812,14 @@ class PDFViewer(QScrollArea):
         if not self.current_page:
             return
 
-        annot.set_info(content=new_text)
-        annot.update(fontsize=fontsize, text_color=text_color, fill_color=fill_color)
+        with self._undoable("editar caixa de texto"):
+            width, height = self._text_box_size(new_text, fontsize)
+            rect = annot.rect
+            annot.set_info(content=new_text)
+            annot.set_rect(pymupdf.Rect(
+                rect.x0, rect.y0, max(rect.x1, rect.x0 + width), max(rect.y1, rect.y0 + height)
+            ))
+            annot.update(fontsize=fontsize, text_color=text_color, fill_color=fill_color)
 
         self.documentModified.emit()
         self.render_current_page()
@@ -490,7 +829,8 @@ class PDFViewer(QScrollArea):
         """CRUD: Delete - Exclui anotação selecionada"""
         if not self.current_page:
             return
-        self.current_page.delete_annot(annot)
+        with self._undoable("apagar anotação"):
+            self.current_page.delete_annot(annot)
         self.documentModified.emit()
         self.render_current_page()
         self.statusMessage.emit("Anotação apagada!")
@@ -499,8 +839,9 @@ class PDFViewer(QScrollArea):
         """CRUD: Delete - Apaga/Oculta qualquer conteúdo original do PDF (Borracha)"""
         if not self.current_page:
             return
-        self.current_page.add_redact_annot(pdf_rect, fill=fill)
-        self.current_page.apply_redactions()
+        with self._undoable("apagar área"):
+            self.current_page.add_redact_annot(pdf_rect, fill=fill)
+            self.current_page.apply_redactions()
 
         self.documentModified.emit()
         self.render_current_page()
@@ -510,21 +851,22 @@ class PDFViewer(QScrollArea):
         """CRUD: Update - Apaga o texto original no local e insere o novo texto"""
         if not self.current_page:
             return
-        # 1. Apaga o texto anterior com fundo branco
-        self.current_page.add_redact_annot(pdf_rect, fill=(1, 1, 1))
-        self.current_page.apply_redactions()
+        with self._undoable("substituir texto"):
+            # 1. Apaga o texto anterior com fundo branco
+            self.current_page.add_redact_annot(pdf_rect, fill=(1, 1, 1))
+            self.current_page.apply_redactions()
 
-        # 2. Adiciona o novo texto no mesmo retângulo
-        rect = pymupdf.Rect(pdf_rect.x0, pdf_rect.y0, pdf_rect.x1, pdf_rect.y1)
-        if rect.height < fontsize * 1.5:
-            rect.y1 = rect.y0 + (fontsize * 1.5)
-        if rect.width < len(new_text) * fontsize * 0.6:
-            rect.x1 = rect.x0 + (len(new_text) * fontsize * 0.6)
+            # 2. Adiciona o novo texto no mesmo retângulo
+            rect = pymupdf.Rect(pdf_rect.x0, pdf_rect.y0, pdf_rect.x1, pdf_rect.y1)
+            if rect.height < fontsize * 1.5:
+                rect.y1 = rect.y0 + (fontsize * 1.5)
+            if rect.width < len(new_text) * fontsize * 0.6:
+                rect.x1 = rect.x0 + (len(new_text) * fontsize * 0.6)
 
-        annot = self.current_page.add_freetext_annot(
-            rect, new_text, fontsize=fontsize, text_color=text_color, fill_color=fill_color
-        )
-        annot.update()
+            annot = self.current_page.add_freetext_annot(
+                rect, new_text, fontsize=fontsize, text_color=text_color, fill_color=fill_color
+            )
+            annot.update()
 
         self.documentModified.emit()
         self.render_current_page()
@@ -534,9 +876,10 @@ class PDFViewer(QScrollArea):
         """Marca-texto (Highlighter)"""
         if not self.current_page:
             return
-        annot = self.current_page.add_highlight_annot(pdf_rect)
-        annot.set_colors(stroke=color)
-        annot.update()
+        with self._undoable("marca-texto"):
+            annot = self.current_page.add_highlight_annot(pdf_rect)
+            annot.set_colors(stroke=color)
+            annot.update()
 
         self.documentModified.emit()
         self.render_current_page()
@@ -555,7 +898,8 @@ class PDFViewer(QScrollArea):
             pix = None
 
             rect = pymupdf.Rect(pdf_point.x, pdf_point.y, pdf_point.x + width, pdf_point.y + height)
-            self.current_page.insert_image(rect, filename=img_path)
+            with self._undoable("inserir imagem"):
+                self.current_page.insert_image(rect, filename=img_path)
 
             self.documentModified.emit()
             self.render_current_page()
@@ -570,7 +914,8 @@ class PDFViewer(QScrollArea):
             return False
 
         if 0 <= page_idx < self.total_pages:
-            self.doc.delete_page(page_idx)
+            with self._undoable("excluir página", page_idx):
+                self.doc.delete_page(page_idx)
             self.total_pages = len(self.doc)
             if self.current_page_idx >= self.total_pages:
                 self.current_page_idx = max(0, self.total_pages - 1)
@@ -593,7 +938,8 @@ class PDFViewer(QScrollArea):
             return False
         target_page = self.doc.load_page(page_idx)
         new_rot = (target_page.rotation + degrees) % 360
-        target_page.set_rotation(new_rot)
+        with self._undoable("girar página", page_idx):
+            target_page.set_rotation(new_rot)
         self.documentModified.emit()
         self.render_current_page()
         self.statusMessage.emit(f"Página {page_idx + 1} girada permanentemente para {new_rot}°.")
@@ -693,14 +1039,15 @@ class PDFViewer(QScrollArea):
                 return False
 
             insert_pos = max(0, min(insert_at_idx, self.total_pages))
-            if pages_to_insert is None:
-                self.doc.insert_pdf(src_doc, from_page=0, to_page=src_len - 1, start_at=insert_pos)
-            else:
-                cur_pos = insert_pos
-                for pno in pages_to_insert:
-                    if 0 <= pno < src_len:
-                        self.doc.insert_pdf(src_doc, from_page=pno, to_page=pno, start_at=cur_pos)
-                        cur_pos += 1
+            with self._undoable("importar páginas", insert_pos):
+                if pages_to_insert is None:
+                    self.doc.insert_pdf(src_doc, from_page=0, to_page=src_len - 1, start_at=insert_pos)
+                else:
+                    cur_pos = insert_pos
+                    for pno in pages_to_insert:
+                        if 0 <= pno < src_len:
+                            self.doc.insert_pdf(src_doc, from_page=pno, to_page=pno, start_at=cur_pos)
+                            cur_pos += 1
 
             src_doc.close()
             self.total_pages = len(self.doc)
@@ -726,36 +1073,37 @@ class PDFViewer(QScrollArea):
         inserted_count = 0
 
         try:
-            for img_path in image_paths:
-                if not os.path.exists(img_path):
-                    continue
-                pix = pymupdf.Pixmap(img_path)
-                img_w, img_h = pix.width, pix.height
-                pix = None
+            with self._undoable("inserir imagens", insert_pos):
+                for img_path in image_paths:
+                    if not os.path.exists(img_path):
+                        continue
+                    pix = pymupdf.Pixmap(img_path)
+                    img_w, img_h = pix.width, pix.height
+                    pix = None
 
-                if fit_to_a4:
-                    if img_w > img_h:
-                        page_w, page_h = 841.89, 595.28
+                    if fit_to_a4:
+                        if img_w > img_h:
+                            page_w, page_h = 841.89, 595.28
+                        else:
+                            page_w, page_h = 595.28, 841.89
+
+                        margin = 20.0
+                        avail_w = page_w - (2 * margin)
+                        avail_h = page_h - (2 * margin)
+                        scale = min(avail_w / img_w, avail_h / img_h)
+                        dest_w = img_w * scale
+                        dest_h = img_h * scale
+                        dest_x = margin + (avail_w - dest_w) / 2
+                        dest_y = margin + (avail_h - dest_h) / 2
+                        rect = pymupdf.Rect(dest_x, dest_y, dest_x + dest_w, dest_y + dest_h)
                     else:
-                        page_w, page_h = 595.28, 841.89
+                        page_w, page_h = float(img_w), float(img_h)
+                        rect = pymupdf.Rect(0, 0, page_w, page_h)
 
-                    margin = 20.0
-                    avail_w = page_w - (2 * margin)
-                    avail_h = page_h - (2 * margin)
-                    scale = min(avail_w / img_w, avail_h / img_h)
-                    dest_w = img_w * scale
-                    dest_h = img_h * scale
-                    dest_x = margin + (avail_w - dest_w) / 2
-                    dest_y = margin + (avail_h - dest_h) / 2
-                    rect = pymupdf.Rect(dest_x, dest_y, dest_x + dest_w, dest_y + dest_h)
-                else:
-                    page_w, page_h = float(img_w), float(img_h)
-                    rect = pymupdf.Rect(0, 0, page_w, page_h)
-
-                page = self.doc.new_page(pno=cur_pos, width=page_w, height=page_h)
-                page.insert_image(rect, filename=img_path)
-                cur_pos += 1
-                inserted_count += 1
+                    page = self.doc.new_page(pno=cur_pos, width=page_w, height=page_h)
+                    page.insert_image(rect, filename=img_path)
+                    cur_pos += 1
+                    inserted_count += 1
 
             self.total_pages = len(self.doc)
             self.current_page_idx = insert_pos
@@ -765,6 +1113,33 @@ class PDFViewer(QScrollArea):
             return True
         except Exception as e:
             QMessageBox.critical(self, "Erro ao Inserir Imagem como Página", f"Falha ao inserir imagens:\n{e}")
+            return False
+
+    def insert_text_page(self, text, title="", insert_at_idx=None, orientation="portrait", font_size=12, text_color=(0, 0, 0), bg_color=None, align_code=pymupdf.TEXT_ALIGN_LEFT):
+        """Insere uma ou mais páginas formatadas com texto no documento"""
+        if not self.doc:
+            self.doc = pymupdf.open()
+            self.total_pages = 0
+
+        insert_pos = self.total_pages if insert_at_idx is None else max(0, min(insert_at_idx, self.total_pages))
+        
+        try:
+            from dialogs import add_text_pages_to_doc
+            with self._undoable("inserir página de texto", insert_pos):
+                pages_added = add_text_pages_to_doc(
+                    self.doc, text, title=title, orientation=orientation,
+                    font_size=font_size, text_color=text_color, bg_color=bg_color,
+                    align_code=align_code, insert_pos=insert_pos
+                )
+
+            self.total_pages = len(self.doc)
+            self.current_page_idx = insert_pos
+            self.documentModified.emit()
+            self.render_current_page()
+            self.statusMessage.emit(f"{pages_added} página(s) de texto inserida(s). Total: {self.total_pages} página(s).")
+            return True
+        except Exception as e:
+            QMessageBox.critical(self, "Erro ao Inserir Página de Texto", f"Falha ao inserir página de texto:\n{e}")
             return False
 
     # --- Navegação e Zoom ---
@@ -863,6 +1238,9 @@ class PDFViewer(QScrollArea):
         if not self.doc or self.total_pages == 0:
             return
 
+        self.canvas.finish_inline_edit()
+        self._lines_cache = None
+        self.canvas.hover_line = None
         self.current_page = self.doc.load_page(self.current_page_idx)
         self.pdf_page_rect = self.current_page.rect
 

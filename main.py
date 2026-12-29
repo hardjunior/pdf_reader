@@ -31,7 +31,8 @@ from thumbnails import SidebarWidget
 from search_widget import SearchBar
 from dialogs import (
     PropertiesDialog, AboutDialog, TextEditDialog,
-    SplitPagesDialog, ImportPdfDialog, ImportImageDialog
+    SplitPagesDialog, ImportPdfDialog, ImportImageDialog,
+    AddTextPageDialog, CreatePdfDialog, MergePdfDialog, merge_files
 )
 from document_tab import DocumentTab, WelcomePlaceholderWidget
 
@@ -75,7 +76,7 @@ class PDFReaderMainWindow(QMainWindow):
         self.active_tool_name = "select"
 
         self.setWindowTitle("Leitor e Editor de PDF")
-        self.resize(1180, 820)
+        self.resize(1280, 820)
         self.setAcceptDrops(True)
 
         self._init_ui()
@@ -170,6 +171,9 @@ class PDFReaderMainWindow(QMainWindow):
         self.empty_widget = WelcomePlaceholderWidget(self)
         self.empty_widget.openRequested.connect(self.prompt_open_file)
         self.empty_widget.createFromImagesRequested.connect(self.prompt_import_image)
+        self.empty_widget.createPdfRequested.connect(self.prompt_create_pdf)
+        self.empty_widget.mergeRequested.connect(self.prompt_merge_files)
+        self.empty_widget.splitRequested.connect(self.split_all_to_folder)
         self.stack.addWidget(self.empty_widget)
 
         self.tab_widget = QTabWidget(self)
@@ -204,12 +208,19 @@ class PDFReaderMainWindow(QMainWindow):
         self.status_label = QLabel("Pronto")
         self.statusBar().addPermanentWidget(self.status_label)
         self._set_controls_enabled(False)
+        self._update_undo_actions()
 
     def _create_menus(self):
         menubar = self.menuBar()
 
         # Menu Arquivo
         file_menu = menubar.addMenu("&Arquivo")
+
+        new_pdf_action = QAction("📄 &Criar Novo Arquivo PDF...", self)
+        new_pdf_action.setShortcut(QKeySequence("Ctrl+N"))
+        new_pdf_action.setToolTip("Criar novo documento PDF combinando PDFs, imagens e texto (Ctrl+N)")
+        new_pdf_action.triggered.connect(self.prompt_create_pdf)
+        file_menu.addAction(new_pdf_action)
 
         new_tab_action = QAction("➕ &Nova Aba...", self)
         new_tab_action.setShortcut(QKeySequence("Ctrl+T"))
@@ -281,6 +292,20 @@ class PDFReaderMainWindow(QMainWindow):
         # Menu Editar
         edit_menu = menubar.addMenu("&Editar")
 
+        self.act_undo = QAction("↩ Desfazer", self)
+        self.act_undo.setShortcut(QKeySequence("Ctrl+Z"))
+        self.act_undo.triggered.connect(lambda: self.viewer.undo() if self.viewer else None)
+        self.act_undo.setIconText("↩")  # na barra aparece só a seta
+        edit_menu.addAction(self.act_undo)
+
+        self.act_redo = QAction("↪ Refazer", self)
+        self.act_redo.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.act_redo.triggered.connect(lambda: self.viewer.redo() if self.viewer else None)
+        self.act_redo.setIconText("↪")
+        edit_menu.addAction(self.act_redo)
+
+        edit_menu.addSeparator()
+
         copy_action = QAction("📋 &Copiar Texto Selecionado", self)
         copy_action.setShortcut(QKeySequence.StandardKey.Copy)
         copy_action.triggered.connect(lambda: self.viewer.canvas.copy_to_clipboard() if self.viewer else None)
@@ -292,6 +317,10 @@ class PDFReaderMainWindow(QMainWindow):
         edit_menu.addAction(find_action)
 
         edit_menu.addSeparator()
+
+        edit_text_action = QAction("✏️ Editar Texto Existente", self)
+        edit_text_action.triggered.connect(lambda: self._set_active_tool("edit_text"))
+        edit_menu.addAction(edit_text_action)
 
         add_text_action = QAction("✍️ Inserir Caixa de Texto", self)
         add_text_action.triggered.connect(lambda: self._set_active_tool("add_text"))
@@ -312,11 +341,22 @@ class PDFReaderMainWindow(QMainWindow):
         # Menu Páginas
         pages_menu = menubar.addMenu("&Páginas")
 
+        create_pdf_act = QAction("📄 Criar Novo Arquivo PDF...", self)
+        create_pdf_act.triggered.connect(self.prompt_create_pdf)
+        pages_menu.addAction(create_pdf_act)
+
+        add_text_page_act = QAction("✍️ Inserir Nova Página de Texto...", self)
+        add_text_page_act.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        add_text_page_act.triggered.connect(self.prompt_add_text_page)
+        pages_menu.addAction(add_text_page_act)
+
         imp_pdf_action = QAction("➕ Importar Páginas de Arquivo PDF...", self)
+        imp_pdf_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
         imp_pdf_action.triggered.connect(lambda: self.prompt_import_pdf())
         pages_menu.addAction(imp_pdf_action)
 
         imp_img_action = QAction("🖼️ Importar Imagem como Nova Página...", self)
+        imp_img_action.setShortcut(QKeySequence("Ctrl+Shift+I"))
         imp_img_action.triggered.connect(lambda: self.prompt_import_image())
         pages_menu.addAction(imp_img_action)
 
@@ -330,7 +370,18 @@ class PDFReaderMainWindow(QMainWindow):
         exp_img_act2.triggered.connect(lambda: self.prompt_export_page_image())
         pages_menu.addAction(exp_img_act2)
 
+        merge_act = QAction("🔗 Juntar Arquivos num Só PDF...", self)
+        merge_act.setShortcut(QKeySequence("Ctrl+J"))
+        merge_act.triggered.connect(self.prompt_merge_files)
+        pages_menu.addAction(merge_act)
+
+        split_all_act = QAction("📂 Separar Todas as Folhas para uma Pasta...", self)
+        split_all_act.setShortcut(QKeySequence("Ctrl+Shift+E"))
+        split_all_act.triggered.connect(self.split_all_to_folder)
+        pages_menu.addAction(split_all_act)
+
         split_act2 = QAction("✂️ Separar / Dividir Páginas...", self)
+        split_act2.setShortcut(QKeySequence("Ctrl+E"))
         split_act2.triggered.connect(self.prompt_split_pages)
         pages_menu.addAction(split_act2)
 
@@ -341,11 +392,19 @@ class PDFReaderMainWindow(QMainWindow):
         pages_menu.addAction(rot_perm_action)
 
         del_page_action = QAction("🗑️ Excluir Página Atual", self)
+        del_page_action.setShortcut(QKeySequence.StandardKey.Delete)
         del_page_action.triggered.connect(self._prompt_delete_page)
         pages_menu.addAction(del_page_action)
 
         # Menu Visualizar
         view_menu = menubar.addMenu("&Visualizar")
+
+        goto_page_act = QAction("🧭 &Ir para Página...", self)
+        goto_page_act.setShortcut(QKeySequence("Ctrl+G"))
+        goto_page_act.triggered.connect(self.prompt_go_to_page)
+        view_menu.addAction(goto_page_act)
+
+        view_menu.addSeparator()
 
         zoom_in_act = QAction("➕ Mais Zoom", self)
         zoom_in_act.setShortcut(QKeySequence.StandardKey.ZoomIn)
@@ -411,29 +470,58 @@ class PDFReaderMainWindow(QMainWindow):
         # Menu Modo de Leitura
         theme_menu = menubar.addMenu("&Modo de Leitura")
         light_act = QAction("☀️ Modo Claro", self)
+        light_act.setShortcut(QKeySequence("Ctrl+Alt+1"))
         light_act.triggered.connect(lambda: self._apply_theme("light"))
         theme_menu.addAction(light_act)
 
         dark_act = QAction("🌙 Modo Escuro (Noturno)", self)
+        dark_act.setShortcut(QKeySequence("Ctrl+Alt+2"))
         dark_act.triggered.connect(lambda: self._apply_theme("dark"))
         theme_menu.addAction(dark_act)
 
         sepia_act = QAction("📜 Modo Sépia (Papel Confortável)", self)
+        sepia_act.setShortcut(QKeySequence("Ctrl+Alt+3"))
         sepia_act.triggered.connect(lambda: self._apply_theme("sepia"))
         theme_menu.addAction(sepia_act)
 
         # Menu Ajuda
         help_menu = menubar.addMenu("A&juda")
-        about_act = QAction("ℹ️ Sobre o Leitor e Editor de PDF", self)
-        about_act.triggered.connect(self.show_about)
+        about_act = QAction("ℹ️ &Sobre o Leitor e Editor de PDF...", self)
+        about_act.setShortcut(QKeySequence("F1"))
+        about_act.triggered.connect(lambda: self.show_about(0))
         help_menu.addAction(about_act)
+
+        shortcuts_act = QAction("⌨️ &Atalhos de Teclado...", self)
+        shortcuts_act.triggered.connect(lambda: self.show_about(1))
+        help_menu.addAction(shortcuts_act)
+
+        # Atalhos de Teclado Globais Adicionais
+        find_next_act = QAction(self)
+        find_next_act.setShortcut(QKeySequence.StandardKey.FindNext)
+        find_next_act.triggered.connect(self._on_find_next_triggered)
+        self.addAction(find_next_act)
+
+        find_prev_act = QAction(self)
+        find_prev_act.setShortcut(QKeySequence.StandardKey.FindPrevious)
+        find_prev_act.triggered.connect(self._on_find_prev_triggered)
+        self.addAction(find_prev_act)
+
+        esc_act = QAction(self)
+        esc_act.setShortcut(QKeySequence("Esc"))
+        esc_act.triggered.connect(self._on_escape_pressed)
+        self.addAction(esc_act)
 
     def _create_toolbar(self):
         toolbar = QToolBar("Barra Principal", self)
         toolbar.setMovable(False)
         self.addToolBar(toolbar)
 
-        # Nova Aba, Abrir, Salvar, Imprimir
+        # Criar Novo PDF, Nova Aba, Abrir, Salvar, Imprimir
+        btn_new_pdf = QAction("📄 Novo", self)
+        btn_new_pdf.setToolTip("Criar Novo Arquivo PDF (Ctrl+N)")
+        btn_new_pdf.triggered.connect(self.prompt_create_pdf)
+        toolbar.addAction(btn_new_pdf)
+
         btn_new_tab = QAction("➕ Aba", self)
         btn_new_tab.setToolTip("Abrir documento em nova aba (Ctrl+T)")
         btn_new_tab.triggered.connect(self.prompt_open_file)
@@ -554,41 +642,58 @@ class PDFReaderMainWindow(QMainWindow):
         edit_toolbar.setMovable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, edit_toolbar)
 
+        edit_toolbar.addAction(self.act_undo)
+        edit_toolbar.addAction(self.act_redo)
+        edit_toolbar.addSeparator()
+
         # Grupo exclusivo de ferramentas
         tool_group = QActionGroup(self)
         tool_group.setExclusive(True)
 
         self.act_tool_select = QAction("👆 Selecionar", self)
-        self.act_tool_select.setToolTip("Modo Visualização / Seleção normal de texto")
+        self.act_tool_select.setToolTip("Modo Visualização / Seleção normal de texto (Alt+1)")
+        self.act_tool_select.setShortcut(QKeySequence("Alt+1"))
         self.act_tool_select.setCheckable(True)
         self.act_tool_select.setChecked(True)
         self.act_tool_select.triggered.connect(lambda: self._set_active_tool("select"))
         tool_group.addAction(self.act_tool_select)
         edit_toolbar.addAction(self.act_tool_select)
 
+        self.act_tool_edit_text = QAction("✏️ Editar", self)
+        self.act_tool_edit_text.setToolTip("Editar texto: clique numa linha do PDF e escreva por cima (Alt+6)")
+        self.act_tool_edit_text.setShortcut(QKeySequence("Alt+6"))
+        self.act_tool_edit_text.setCheckable(True)
+        self.act_tool_edit_text.triggered.connect(lambda: self._set_active_tool("edit_text"))
+        tool_group.addAction(self.act_tool_edit_text)
+        edit_toolbar.addAction(self.act_tool_edit_text)
+
         self.act_tool_add_text = QAction("✍️ Texto", self)
-        self.act_tool_add_text.setToolTip("Adicionar texto: Clique em qualquer lugar da página para inserir texto")
+        self.act_tool_add_text.setToolTip("Adicionar texto: Clique em qualquer lugar da página para inserir texto (Alt+2)")
+        self.act_tool_add_text.setShortcut(QKeySequence("Alt+2"))
         self.act_tool_add_text.setCheckable(True)
         self.act_tool_add_text.triggered.connect(lambda: self._set_active_tool("add_text"))
         tool_group.addAction(self.act_tool_add_text)
         edit_toolbar.addAction(self.act_tool_add_text)
 
         self.act_tool_eraser = QAction("🧹 Borracha", self)
-        self.act_tool_eraser.setToolTip("Borracha: Arraste um retângulo sobre o conteúdo para apagá-lo")
+        self.act_tool_eraser.setToolTip("Borracha: Arraste um retângulo sobre o conteúdo para apagá-lo (Alt+3)")
+        self.act_tool_eraser.setShortcut(QKeySequence("Alt+3"))
         self.act_tool_eraser.setCheckable(True)
         self.act_tool_eraser.triggered.connect(lambda: self._set_active_tool("eraser"))
         tool_group.addAction(self.act_tool_eraser)
         edit_toolbar.addAction(self.act_tool_eraser)
 
         self.act_tool_highlight = QAction("🖍️ Realçar", self)
-        self.act_tool_highlight.setToolTip("Marca-texto: Arraste sobre um trecho para destacar em amarelo")
+        self.act_tool_highlight.setToolTip("Marca-texto: Arraste sobre um trecho para destacar em amarelo (Alt+4)")
+        self.act_tool_highlight.setShortcut(QKeySequence("Alt+4"))
         self.act_tool_highlight.setCheckable(True)
         self.act_tool_highlight.triggered.connect(lambda: self._set_active_tool("highlight"))
         tool_group.addAction(self.act_tool_highlight)
         edit_toolbar.addAction(self.act_tool_highlight)
 
         self.act_tool_sig = QAction("✒️ Assinatura", self)
-        self.act_tool_sig.setToolTip("Assinatura: Clique na folha para inserir imagem ou carimbo de assinatura")
+        self.act_tool_sig.setToolTip("Assinatura: Clique na folha para inserir imagem ou carimbo de assinatura (Alt+5)")
+        self.act_tool_sig.setShortcut(QKeySequence("Alt+5"))
         self.act_tool_sig.setCheckable(True)
         self.act_tool_sig.triggered.connect(lambda: self._set_active_tool("insert_image"))
         tool_group.addAction(self.act_tool_sig)
@@ -597,10 +702,24 @@ class PDFReaderMainWindow(QMainWindow):
         edit_toolbar.addSeparator()
 
         # Operações de Página
-        act_split_page = QAction("✂️ Separar", self)
-        act_split_page.setToolTip("Separar páginas em arquivos individuais, extrair intervalo ou exportar como imagem")
+        act_merge = QAction("🔗 Juntar", self)
+        act_merge.setToolTip("Juntar vários PDFs e imagens num único arquivo (Ctrl+J)")
+        act_merge.triggered.connect(self.prompt_merge_files)
+        edit_toolbar.addAction(act_merge)
+
+        split_menu = QMenu(self)
+        act_split_all = split_menu.addAction("📂 Separar todas as folhas para uma pasta... (Ctrl+Shift+E)")
+        act_split_all.triggered.connect(self.split_all_to_folder)
+        act_split_page = split_menu.addAction("✂️ Escolher páginas e formato... (Ctrl+E)")
         act_split_page.triggered.connect(self.prompt_split_pages)
-        edit_toolbar.addAction(act_split_page)
+
+        self.btn_split_tool = QToolButton(self)
+        self.btn_split_tool.setText("✂️ Separar")
+        self.btn_split_tool.setToolTip("Separar as folhas do PDF em arquivos individuais")
+        self.btn_split_tool.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_split_tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_split_tool.setMenu(split_menu)
+        edit_toolbar.addWidget(self.btn_split_tool)
 
         # Exportar Página (Menu com PDF e Imagem)
         btn_export_menu = QMenu(self)
@@ -619,10 +738,15 @@ class PDFReaderMainWindow(QMainWindow):
 
         # Importar Páginas / Imagens (Menu com PDF e Imagem)
         btn_import_menu = QMenu(self)
-        act_imp_pdf = btn_import_menu.addAction("📄 Importar Páginas de Arquivo PDF...")
+        act_imp_pdf = btn_import_menu.addAction("📄 Importar Páginas de Arquivo PDF... (Ctrl+Shift+P)")
         act_imp_pdf.triggered.connect(lambda: self.prompt_import_pdf())
-        act_imp_img = btn_import_menu.addAction("🖼️ Importar Imagens como Novas Páginas...")
+        act_imp_img = btn_import_menu.addAction("🖼️ Importar Imagens como Novas Páginas... (Ctrl+Shift+I)")
         act_imp_img.triggered.connect(lambda: self.prompt_import_image())
+        act_new_text = btn_import_menu.addAction("✍️ Inserir Nova Página de Texto... (Ctrl+Shift+N)")
+        act_new_text.triggered.connect(self.prompt_add_text_page)
+        btn_import_menu.addSeparator()
+        act_create_doc = btn_import_menu.addAction("📄 Criador Completo de PDF... (Ctrl+N)")
+        act_create_doc.triggered.connect(self.prompt_create_pdf)
 
         self.btn_import_tool = QToolButton(self)
         self.btn_import_tool.setText("➕ Importar")
@@ -634,7 +758,7 @@ class PDFReaderMainWindow(QMainWindow):
 
         edit_toolbar.addSeparator()
 
-        act_rot_perm = QAction("↻ Girar Página", self)
+        act_rot_perm = QAction("↻ Girar", self)
         act_rot_perm.setToolTip("Girar e salvar permanentemente a orientação da página no PDF")
         act_rot_perm.triggered.connect(self._prompt_rotate_page_perm)
         edit_toolbar.addAction(act_rot_perm)
@@ -650,8 +774,18 @@ class PDFReaderMainWindow(QMainWindow):
         self.active_tool_name = tool_name
         if self.viewer:
             self.viewer.set_tool(tool_name)
+        # Mantém o botão certo marcado quando a ferramenta é escolhida pelo menu
+        button = {
+            "select": self.act_tool_select, "edit_text": self.act_tool_edit_text,
+            "add_text": self.act_tool_add_text, "eraser": self.act_tool_eraser,
+            "highlight": self.act_tool_highlight, "insert_image": self.act_tool_sig,
+        }.get(tool_name)
+        if button:
+            button.setChecked(True)
         if tool_name == "add_text":
             self.statusBar().showMessage("Modo 'Adicionar Texto': Clique na folha onde deseja inserir o texto.", 6000)
+        elif tool_name == "edit_text":
+            self.statusBar().showMessage("Modo 'Editar Texto': clique numa linha de texto e escreva por cima. Enter aplica, Esc cancela.", 8000)
         elif tool_name == "eraser":
             self.statusBar().showMessage("Modo 'Borracha': Arraste um retângulo sobre o conteúdo a ser apagado.", 6000)
         elif tool_name == "highlight":
@@ -696,6 +830,7 @@ class PDFReaderMainWindow(QMainWindow):
         tab.zoomChanged.connect(self._on_tab_zoom_changed)
         tab.statusMessage.connect(self._on_tab_status_message)
         tab.documentModified.connect(self._on_tab_document_modified)
+        tab.documentReplaced.connect(self._on_tab_document_replaced)
 
         self._apply_theme_to_tab(tab)
         if hasattr(self, 'active_tool_name'):
@@ -722,11 +857,13 @@ class PDFReaderMainWindow(QMainWindow):
         tab.load_doc(doc, file_path)
         if file_path is None:
             tab.is_modified = True
+            tab.viewer.mark_never_saved()
 
         tab.pageChanged.connect(self._on_tab_page_changed)
         tab.zoomChanged.connect(self._on_tab_zoom_changed)
         tab.statusMessage.connect(self._on_tab_status_message)
         tab.documentModified.connect(self._on_tab_document_modified)
+        tab.documentReplaced.connect(self._on_tab_document_replaced)
 
         self._apply_theme_to_tab(tab)
         if hasattr(self, 'active_tool_name'):
@@ -742,53 +879,50 @@ class PDFReaderMainWindow(QMainWindow):
     def save_tab_document(self, tab):
         if not tab or not tab.doc:
             return False
+        tab.viewer.canvas.finish_inline_edit()
 
-        if not tab.file_path:
+        dest_path = tab.file_path
+        if not dest_path:
             dest_path, _ = QFileDialog.getSaveFileName(
                 self, "Salvar Documento Como", "", "Arquivos PDF (*.pdf)"
             )
             if not dest_path:
                 return False
-            try:
-                curr_p = tab.viewer.current_page_idx
-                tab.doc.save(dest_path, garbage=3, deflate=True)
-                tab.file_path = dest_path
-                tab.doc.close()
-                tab.load_file(dest_path)
+
+        curr_p = tab.viewer.current_page_idx
+        tmp_path = dest_path + ".tmp"
+        working_copy = None
+        try:
+            data = tab.viewer.compact_bytes()
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+
+            # O Windows não deixa substituir um arquivo aberto: fecha, troca e reabre
+            working_copy = tab.doc.tobytes()
+            tab.sidebar.thumbnail_list.pause()
+            tab.doc.close()
+            os.replace(tmp_path, dest_path)
+            tab.load_file(dest_path)
+        except Exception as e:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            if working_copy is not None:
+                # Não perde o trabalho: continua com a versão em memória
+                tab.load_doc(pymupdf.open(stream=working_copy, filetype="pdf"), tab.file_path)
                 tab.viewer.go_to_page(curr_p)
-                tab.is_modified = False
-                self._update_tab_title(tab)
-                self._update_window_title()
-                self._add_to_recent(dest_path)
-                self.statusBar().showMessage(f"Documento salvo em '{os.path.basename(dest_path)}'!", 5000)
-                return True
-            except Exception as e:
-                QMessageBox.critical(self, "Erro ao Salvar", f"Falha ao salvar:\n{e}")
-                return False
-        else:
-            try:
-                curr_p = tab.viewer.current_page_idx
-                doc_bytes = tab.doc.tobytes(garbage=3, deflate=True)
-                tmp_path = tab.file_path + ".tmp"
-                with open(tmp_path, "wb") as f:
-                    f.write(doc_bytes)
+                self._on_tab_document_replaced(tab)
+            QMessageBox.critical(self, "Erro ao Salvar", f"Não foi possível salvar alterações:\n{e}")
+            return False
 
-                tab.doc.close()
-
-                if os.path.exists(tab.file_path):
-                    os.remove(tab.file_path)
-                os.replace(tmp_path, tab.file_path)
-
-                tab.load_file(tab.file_path)
-                tab.viewer.go_to_page(curr_p)
-                tab.is_modified = False
-                self._update_tab_title(tab)
-                self._update_window_title()
-                self.statusBar().showMessage("Documento salvo com sucesso!", 5000)
-                return True
-            except Exception as e:
-                QMessageBox.critical(self, "Erro ao Salvar", f"Não foi possível salvar alterações:\n{e}")
-                return False
+        tab.viewer.go_to_page(curr_p)
+        tab.viewer.mark_saved()
+        tab.is_modified = False
+        self._on_tab_document_replaced(tab)
+        self._update_tab_title(tab)
+        self._update_window_title()
+        self._add_to_recent(dest_path)
+        self.statusBar().showMessage(f"Documento salvo em '{os.path.basename(dest_path)}'!", 5000)
+        return True
 
     def save_document(self):
         if self.current_tab:
@@ -798,12 +932,15 @@ class PDFReaderMainWindow(QMainWindow):
         tab = self.current_tab
         if not tab or not tab.doc:
             return
+        tab.viewer.canvas.finish_inline_edit()
         dest_path, _ = QFileDialog.getSaveFileName(
             self, "Salvar Cópia do PDF Como", "", "Arquivos PDF (*.pdf)"
         )
         if dest_path:
             try:
-                tab.doc.save(dest_path, garbage=3, deflate=True)
+                data = tab.viewer.compact_bytes()
+                with open(dest_path, "wb") as f:
+                    f.write(data)
                 self._add_to_recent(dest_path)
                 QMessageBox.information(self, "Sucesso", "Cópia do arquivo salva com sucesso!")
             except Exception as e:
@@ -816,6 +953,7 @@ class PDFReaderMainWindow(QMainWindow):
         if not isinstance(tab, DocumentTab):
             return
 
+        tab.viewer.canvas.finish_inline_edit()
         if tab.is_modified and tab.doc:
             self.tab_widget.setCurrentIndex(index)
             fname = tab.tab_name
@@ -876,6 +1014,7 @@ class PDFReaderMainWindow(QMainWindow):
             new_tab.zoomChanged.connect(self._on_tab_zoom_changed)
             new_tab.statusMessage.connect(self._on_tab_status_message)
             new_tab.documentModified.connect(self._on_tab_document_modified)
+            new_tab.documentReplaced.connect(self._on_tab_document_replaced)
             self._apply_theme_to_tab(new_tab)
             new_tab.viewer.go_to_page(tab.viewer.current_page_idx)
             idx = self.tab_widget.addTab(new_tab, f"{new_tab.display_title} (Cópia)")
@@ -943,6 +1082,7 @@ class PDFReaderMainWindow(QMainWindow):
             self.btn_sidebar.blockSignals(False)
 
             self._update_window_title()
+            self._update_undo_actions()
             self.status_label.setText(f"Aba ativa: {tab.tab_name}")
             self._set_controls_enabled(True)
         else:
@@ -960,6 +1100,7 @@ class PDFReaderMainWindow(QMainWindow):
         self.setWindowTitle("Leitor e Editor de PDF")
         self.status_label.setText("Nenhum arquivo aberto")
         self._set_controls_enabled(False)
+        self._update_undo_actions()
 
     def _on_tab_page_changed(self, tab, current_page, total_pages):
         if tab == self.current_tab:
@@ -987,6 +1128,28 @@ class PDFReaderMainWindow(QMainWindow):
         self._update_tab_title(tab)
         if tab == self.current_tab:
             self._update_window_title()
+            self._update_undo_actions()
+
+    def _on_tab_document_replaced(self, tab):
+        """O documento da aba é outro objeto: atualiza a busca e o contador de páginas"""
+        if tab != self.current_tab or not tab.doc:
+            return
+        self.search_bar.set_document(tab.doc)
+        total = len(tab.doc)
+        self.spin_page.blockSignals(True)
+        self.spin_page.setMaximum(max(1, total))
+        self.spin_page.setValue(tab.viewer.current_page_idx + 1)
+        self.spin_page.blockSignals(False)
+        self.lbl_total_pages.setText(f" / {total} ")
+
+    def _update_undo_actions(self):
+        viewer = self.viewer
+        for action, name, label, keys in (
+            (self.act_undo, "Desfazer", viewer.undo_label if viewer else None, "Ctrl+Z"),
+            (self.act_redo, "Refazer", viewer.redo_label if viewer else None, "Ctrl+Y"),
+        ):
+            action.setEnabled(label is not None)
+            action.setToolTip(f"{name}: {label} ({keys})" if label else f"{name} ({keys})")
 
     def _setup_tab_close_button(self, idx):
         bar = self.tab_widget.tabBar()
@@ -1032,6 +1195,8 @@ class PDFReaderMainWindow(QMainWindow):
     def closeEvent(self, event):
         for i in range(self.tab_widget.count()):
             tab = self.tab_widget.widget(i)
+            if isinstance(tab, DocumentTab):
+                tab.viewer.canvas.finish_inline_edit()
             if isinstance(tab, DocumentTab) and tab.is_modified and tab.doc:
                 self.tab_widget.setCurrentIndex(i)
                 fname = tab.tab_name
@@ -1062,6 +1227,7 @@ class PDFReaderMainWindow(QMainWindow):
             QMessageBox.information(self, "Aviso", "Nenhum documento aberto para exportar.")
             return
 
+        self.viewer.canvas.finish_inline_edit()
         target_idx = self.viewer.current_page_idx if page_idx is None else page_idx
         if target_idx < 0 or target_idx >= len(self.doc):
             return
@@ -1085,6 +1251,7 @@ class PDFReaderMainWindow(QMainWindow):
             QMessageBox.information(self, "Aviso", "Nenhum documento aberto para exportar.")
             return
 
+        self.viewer.canvas.finish_inline_edit()
         target_idx = self.viewer.current_page_idx if page_idx is None else page_idx
         if target_idx < 0 or target_idx >= len(self.doc):
             return
@@ -1109,6 +1276,7 @@ class PDFReaderMainWindow(QMainWindow):
             QMessageBox.information(self, "Aviso", "Nenhum documento aberto para separar páginas.")
             return
 
+        self.viewer.canvas.finish_inline_edit()
         dlg = SplitPagesDialog(len(self.doc), self.viewer.current_page_idx, parent=self)
         if dlg.exec() == SplitPagesDialog.DialogCode.Accepted:
             pages = dlg.get_pages()
@@ -1169,6 +1337,82 @@ class PDFReaderMainWindow(QMainWindow):
                             f"{count} imagem(ns) exportada(s) com sucesso na pasta:\n{dest_dir}"
                         )
 
+    def split_all_to_folder(self):
+        """Separa todas as folhas, uma por arquivo, numa pasta nova"""
+        if not self.doc or len(self.doc) == 0:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Escolha o PDF a Separar", "", "Arquivos PDF (*.pdf)"
+            )
+            if not path or not self.open_pdf_file(path):
+                return
+        self.viewer.canvas.finish_inline_edit()
+
+        parent_dir = QFileDialog.getExistingDirectory(
+            self, "Onde Guardar as Folhas Separadas?",
+            os.path.dirname(self.current_file_path) if self.current_file_path else ""
+        )
+        if not parent_dir:
+            return
+
+        base_name = "documento"
+        if self.current_file_path:
+            base_name = os.path.splitext(os.path.basename(self.current_file_path))[0]
+
+        # Pasta própria e nova, para nunca substituir arquivos existentes
+        dest_dir = os.path.join(parent_dir, f"{base_name}_folhas")
+        number = 2
+        while os.path.exists(dest_dir):
+            dest_dir = os.path.join(parent_dir, f"{base_name}_folhas_{number}")
+            number += 1
+        try:
+            os.makedirs(dest_dir)
+        except OSError as e:
+            QMessageBox.critical(self, "Erro", f"Não foi possível criar a pasta:\n{e}")
+            return
+
+        total = len(self.doc)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            count = self.viewer.split_pages_to_folder(list(range(total)), dest_dir, base_name=base_name)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if count == total:
+            self.statusBar().showMessage(f"{count} folhas separadas!", 5000)
+            QMessageBox.information(
+                self, "Folhas Separadas", f"{count} arquivo(s) PDF guardado(s) em:\n{dest_dir}"
+            )
+            os.startfile(dest_dir)
+
+    def prompt_merge_files(self):
+        """Junta vários PDFs e imagens num único arquivo e abre o resultado"""
+        dlg = MergePdfDialog(self)
+        if dlg.exec() != MergePdfDialog.DialogCode.Accepted:
+            return
+        paths = dlg.get_files()
+        dest_path, _ = QFileDialog.getSaveFileName(
+            self, "Salvar PDF Junto Como",
+            os.path.join(os.path.dirname(paths[0]), "documento_junto.pdf"), "Arquivos PDF (*.pdf)"
+        )
+        if not dest_path:
+            return
+        for i in range(self.tab_widget.count()):
+            open_path = self.tab_widget.widget(i).file_path
+            if open_path and os.path.normcase(os.path.abspath(open_path)) == os.path.normcase(os.path.abspath(dest_path)):
+                QMessageBox.warning(self, "Arquivo Aberto", "Esse arquivo está aberto numa aba. Escolha outro nome.")
+                return
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            with merge_files(paths) as doc:
+                doc.save(dest_path, garbage=3, deflate=True)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Erro ao Juntar", f"Não foi possível juntar os arquivos:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        if self.open_pdf_file(dest_path):
+            self.statusBar().showMessage(f"{len(paths)} arquivos juntos em '{os.path.basename(dest_path)}'!", 6000)
+
     def prompt_import_pdf(self, insert_at=None):
         """Abre diálogo para importar páginas de outro arquivo PDF"""
         curr_idx = self.viewer.current_page_idx if self.doc else 0
@@ -1185,9 +1429,12 @@ class PDFReaderMainWindow(QMainWindow):
                     self.open_pdf_file(src_file)
                     return
                 else:
-                    self.doc = pymupdf.open()
-                    self.current_file_path = None
-                    self.viewer.load_document(self.doc)
+                    doc = pymupdf.open()
+                    with pymupdf.open(src_file) as src:
+                        for pno in pages_to_import:
+                            doc.insert_pdf(src, from_page=pno, to_page=pno)
+                    self.create_new_tab_with_doc(doc)
+                    return
 
             success = self.viewer.insert_pdf_pages(src_file, target_pos, pages_to_import)
             if success:
@@ -1205,19 +1452,102 @@ class PDFReaderMainWindow(QMainWindow):
                 target_pos = insert_at
 
             if not self.doc:
-                self.doc = pymupdf.open()
-                self.current_file_path = None
-                self.viewer.load_document(self.doc)
+                builder = PDFViewer()
+                if builder.insert_image_pages(images, 0, fit_to_a4=fit_to_a4):
+                    self.create_new_tab_with_doc(builder.doc)
+                return
 
             success = self.viewer.insert_image_pages(images, target_pos, fit_to_a4=fit_to_a4)
             if success:
                 self._sync_ui_after_pages_changed()
 
+    def prompt_create_pdf(self):
+        """Abre o diálogo avançado para criar um novo PDF a partir de PDFs, imagens e textos"""
+        dlg = CreatePdfDialog(self)
+        if dlg.exec() == CreatePdfDialog.DialogCode.Accepted:
+            if dlg.created_file_path:
+                self.open_pdf_file(dlg.created_file_path)
+            elif dlg.created_doc:
+                tab = self.create_new_tab_with_doc(dlg.created_doc, file_path=None, title=dlg.document_title)
+                tab.is_modified = True
+                self._update_tab_title(tab)
+                self.statusBar().showMessage("Novo documento PDF criado com sucesso!", 5000)
+
+    def prompt_add_text_page(self, insert_at=None):
+        """Abre diálogo para criar e inserir uma nova página de texto no documento"""
+        curr_idx = self.viewer.current_page_idx if self.doc else 0
+        total_p = len(self.doc) if self.doc else 0
+
+        dlg = AddTextPageDialog(curr_idx, total_p, show_position=(total_p > 0 and insert_at is None), parent=self)
+        if dlg.exec() == AddTextPageDialog.DialogCode.Accepted:
+            title, content, size, orient, color, bg_color, align_code, target_pos = dlg.get_data()
+            if insert_at is not None:
+                target_pos = insert_at
+
+            if not self.doc:
+                doc = pymupdf.open()
+                from dialogs import add_text_pages_to_doc
+                add_text_pages_to_doc(
+                    doc, text=content, title=title, orientation=orient,
+                    font_size=size, text_color=color, bg_color=bg_color,
+                    align_code=align_code, insert_pos=0
+                )
+                tab = self.create_new_tab_with_doc(doc, file_path=None, title=title or "Novo Documento")
+                tab.is_modified = True
+                self._update_tab_title(tab)
+                self.statusBar().showMessage("Novo documento com página de texto criado!", 5000)
+                return
+
+            success = self.viewer.insert_text_page(
+                text=content, title=title, insert_at_idx=target_pos,
+                orientation=orient, font_size=size, text_color=color,
+                bg_color=bg_color, align_code=align_code
+            )
+            if success:
+                self._sync_ui_after_pages_changed()
+
+    def prompt_go_to_page(self):
+        """Navega rapidamente até uma página indicada pelo usuário"""
+        if not self.doc or len(self.doc) == 0:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        total = len(self.doc)
+        curr = self.viewer.current_page_idx + 1
+        page_num, ok = QInputDialog.getInt(
+            self, "Ir para Página", f"Digite o número da página (1 a {total}):",
+            curr, 1, total, 1
+        )
+        if ok and 1 <= page_num <= total:
+            self.viewer.go_to_page(page_num - 1)
+
+    def _on_find_next_triggered(self):
+        if not self.doc:
+            return
+        if not self.search_bar.isVisible():
+            self.toggle_search()
+        else:
+            self.search_bar.find_next()
+
+    def _on_find_prev_triggered(self):
+        if not self.doc:
+            return
+        if not self.search_bar.isVisible():
+            self.toggle_search()
+        else:
+            self.search_bar.find_prev()
+
+    def _on_escape_pressed(self):
+        if self.search_bar.isVisible():
+            self.search_bar.close_search()
+        elif self.active_tool_name != "select":
+            self._set_active_tool("select")
+            if hasattr(self, 'act_tool_select'):
+                self.act_tool_select.setChecked(True)
+
     def _prompt_rotate_specific_page(self, page_idx):
         if not self.doc or page_idx < 0 or page_idx >= len(self.doc):
             return
         self.viewer.rotate_specific_page_permanent(page_idx, 90)
-        self.sidebar.load_document(self.doc)
 
     def _prompt_delete_specific_page(self, page_idx):
         if not self.doc or page_idx < 0 or page_idx >= len(self.doc):
@@ -1248,9 +1578,7 @@ class PDFReaderMainWindow(QMainWindow):
         self.spin_page.setValue(curr)
         self.spin_page.blockSignals(False)
         self.lbl_total_pages.setText(f" / {total} ")
-        self.sidebar.load_document(self.doc)
         self.search_bar.set_document(self.doc)
-        self.is_modified = True
         self._update_window_title()
 
     def print_document(self):
@@ -1258,6 +1586,7 @@ class PDFReaderMainWindow(QMainWindow):
             QMessageBox.information(self, "Aviso", "Nenhum documento aberto para imprimir.")
             return
 
+        self.viewer.canvas.finish_inline_edit()
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         print_dialog = QPrintDialog(printer, self)
         print_dialog.setWindowTitle("Imprimir Documento PDF")
@@ -1295,8 +1624,8 @@ class PDFReaderMainWindow(QMainWindow):
         dlg = PropertiesDialog(self.doc, self.current_file_path, self)
         dlg.exec()
 
-    def show_about(self):
-        dlg = AboutDialog(self)
+    def show_about(self, initial_tab=0):
+        dlg = AboutDialog(initial_tab=initial_tab, parent=self)
         dlg.exec()
 
     def toggle_sidebar(self):

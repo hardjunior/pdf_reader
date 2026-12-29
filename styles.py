@@ -121,6 +121,12 @@ QToolButton:checked {{
     color: #ffffff;
 }}
 
+QToolButton:disabled {{
+    color: #94a3b8;
+    background-color: #f1f5f9;
+    border-color: #e2e8f0;
+}}
+
 QToolButton::menu-indicator {{
     subcontrol-origin: padding;
     subcontrol-position: center right;
@@ -376,6 +382,61 @@ QLabel#dialogCard {{
     color: #0f172a;
 }}
 
+QScrollArea {{
+    border: none;
+    background-color: transparent;
+}}
+
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+}}
+
+/* Estilos de Cards e Diálogos de Criação / Sobre */
+QFrame#aboutCard {{
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 12px;
+}}
+
+QFrame#signatureCard {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1e3a8a, stop:0.5 #2563eb, stop:1 #0284c7);
+    border-radius: 8px;
+    padding: 14px;
+}}
+
+QLabel#signatureText {{
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: bold;
+}}
+
+QLabel#signatureSub {{
+    color: #e2e8f0;
+    font-size: 12px;
+}}
+
+QListWidget#queueList {{
+    background-color: #ffffff;
+    border: 1.5px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 4px;
+}}
+
+QListWidget#queueList::item {{
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 5px;
+    padding: 8px 10px;
+    margin-bottom: 4px;
+}}
+
+QListWidget#queueList::item:selected {{
+    background-color: #2563eb;
+    color: #ffffff;
+    border-color: #1d4ed8;
+}}
+
 QLabel#welcomeTitle {{
     font-size: 22px;
     font-weight: bold;
@@ -536,6 +597,12 @@ QToolButton:checked {{
     background-color: #2563eb;
     border: 1px solid #3b82f6;
     color: #ffffff;
+}}
+
+QToolButton:disabled {{
+    color: #64748b;
+    background-color: #1e293b;
+    border-color: #1e293b;
 }}
 
 QToolButton::menu-indicator {{
@@ -794,6 +861,63 @@ QLabel#dialogCard {{
     border-radius: 6px;
     border: 1px solid #334155;
     color: #f8fafc;
+}}
+
+QScrollArea {{
+    border: none;
+    background-color: transparent;
+}}
+
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+}}
+
+/* Estilos de Cards e Diálogos de Criação / Sobre (Modo Escuro) */
+QFrame#aboutCard {{
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 12px;
+}}
+
+QFrame#signatureCard {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f172a, stop:0.5 #1e3a8a, stop:1 #0369a1);
+    border: 1.5px solid #38bdf8;
+    border-radius: 8px;
+    padding: 14px;
+}}
+
+QLabel#signatureText {{
+    color: #38bdf8;
+    font-size: 15px;
+    font-weight: bold;
+}}
+
+QLabel#signatureSub {{
+    color: #cbd5e1;
+    font-size: 12px;
+}}
+
+QListWidget#queueList {{
+    background-color: #0f172a;
+    border: 1.5px solid #334155;
+    border-radius: 6px;
+    padding: 4px;
+}}
+
+QListWidget#queueList::item {{
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 8px 10px;
+    margin-bottom: 4px;
+    color: #f8fafc;
+}}
+
+QListWidget#queueList::item:selected {{
+    background-color: #0284c7;
+    color: #ffffff;
+    border-color: #38bdf8;
 }}
 
 QLabel#welcomeTitle {{

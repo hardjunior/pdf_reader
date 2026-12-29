@@ -24,6 +24,7 @@ class DocumentTab(QWidget):
     zoomChanged = pyqtSignal(object, float)          # (self, zoom)
     statusMessage = pyqtSignal(object, str)          # (self, msg)
     documentModified = pyqtSignal(object)            # (self)
+    documentReplaced = pyqtSignal(object)            # (self)
 
     def __init__(self, main_window, parent=None):
         super().__init__(parent)
@@ -44,6 +45,7 @@ class DocumentTab(QWidget):
         self.sidebar.exportPagePdfRequested.connect(self.main_window.prompt_export_page_pdf)
         self.sidebar.exportPageImageRequested.connect(self.main_window.prompt_export_page_image)
         self.sidebar.splitPagesRequested.connect(self.main_window.prompt_split_pages)
+        self.sidebar.addTextPageRequested.connect(self.main_window.prompt_add_text_page)
         self.sidebar.importPdfRequested.connect(self.main_window.prompt_import_pdf)
         self.sidebar.importImageRequested.connect(self.main_window.prompt_import_image)
         self.sidebar.rotatePageRequested.connect(self.main_window._prompt_rotate_specific_page)
@@ -55,6 +57,8 @@ class DocumentTab(QWidget):
         self.viewer.zoomChanged.connect(self._on_viewer_zoom_changed)
         self.viewer.statusMessage.connect(self._on_viewer_status_message)
         self.viewer.documentModified.connect(self._on_viewer_document_modified)
+        self.viewer.aboutToModify.connect(self.sidebar.thumbnail_list.pause)
+        self.viewer.documentReplaced.connect(self._on_viewer_document_replaced)
         self.splitter.addWidget(self.viewer)
 
         self.splitter.setSizes([260, 920])
@@ -91,6 +95,7 @@ class DocumentTab(QWidget):
 
     def close_tab(self):
         """Encerra threads em background e fecha recursos do documento"""
+        self.viewer.canvas.finish_inline_edit(commit=False)
         try:
             if self.sidebar.thumbnail_list._worker and self.sidebar.thumbnail_list._worker.isRunning():
                 self.sidebar.thumbnail_list._worker.cancel()
@@ -122,14 +127,27 @@ class DocumentTab(QWidget):
         self.statusMessage.emit(self, msg)
 
     def _on_viewer_document_modified(self):
-        self.is_modified = True
+        self.is_modified = self.viewer.has_unsaved_changes
+        thumbnails = self.sidebar.thumbnail_list
+        if thumbnails.count() == len(self.doc):
+            thumbnails.refresh_page(self.doc, self.viewer.last_changed_page)
+        else:
+            self.sidebar.load_document(self.doc)
         self.documentModified.emit(self)
+
+    def _on_viewer_document_replaced(self):
+        """Desfazer/refazer troca o objeto do documento: atualiza a referência da aba"""
+        self.doc = self.viewer.doc
+        self.documentReplaced.emit(self)
 
 
 class WelcomePlaceholderWidget(QWidget):
     """Exibido no centro da janela quando nenhuma aba/documento está aberto"""
     openRequested = pyqtSignal()
     createFromImagesRequested = pyqtSignal()
+    createPdfRequested = pyqtSignal()
+    mergeRequested = pyqtSignal()
+    splitRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -156,9 +174,15 @@ class WelcomePlaceholderWidget(QWidget):
         btn_box.setSpacing(12)
         btn_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        btn_create = QPushButton("✨ Criar Novo Arquivo PDF...")
+        btn_create.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_create.setObjectName("primaryButton")
+        btn_create.clicked.connect(self.createPdfRequested.emit)
+        btn_box.addWidget(btn_create)
+
         btn_open = QPushButton("📂 Abrir Arquivo PDF...")
         btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open.setObjectName("primaryButton")
+        btn_open.setObjectName("secondaryButton")
         btn_open.clicked.connect(self.openRequested.emit)
         btn_box.addWidget(btn_open)
 
@@ -169,6 +193,20 @@ class WelcomePlaceholderWidget(QWidget):
         btn_box.addWidget(btn_img)
 
         layout.addLayout(btn_box)
+
+        pages_box = QHBoxLayout()
+        pages_box.setSpacing(12)
+        pages_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        for label, signal in (
+            ("🔗 Juntar Vários Arquivos num Só PDF...", self.mergeRequested),
+            ("✂️ Separar Todas as Folhas de um PDF...", self.splitRequested),
+        ):
+            button = QPushButton(label)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setObjectName("secondaryButton")
+            button.clicked.connect(signal.emit)
+            pages_box.addWidget(button)
+        layout.addLayout(pages_box)
 
         hint = QLabel("💡 Dica: Você também pode arrastar e soltar múltiplos arquivos PDF diretamente aqui.")
         hint.setObjectName("welcomeHint")
