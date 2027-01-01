@@ -1,2 +1,4 @@
 PyQt6>=6.6.0
 pymupdf>=1.23.0
+# Opcional: fallback para OCR fora do Windows 10/11
+# Pillow>=10.0.0

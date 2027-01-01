@@ -6,6 +6,7 @@ import sys
 sys.modules['pymupdf.layout'] = None
 
 import os
+from collections import OrderedDict
 from contextlib import contextmanager
 
 import pymupdf
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from dialogs import TextEditDialog
+from ocr_engine import apply_ocr_layer_to_page
 from text_editing import get_editable_lines, replace_line_text
 
 
@@ -44,10 +46,10 @@ class InlineLineEditor(QLineEdit):
         pixels = max(10, round(style["size"] * canvas.viewer.zoom))
         weight = "bold" if style["flags"] & 16 or "bold" in name else "normal"
         self.setStyleSheet(
-            "QLineEdit { background: #ffffff; color: #0f172a; border: 2px solid #2563eb;"
-            f" border-radius: 2px; padding: 0px; margin: 0px; min-height: 0px;"
+            "QLineEdit { background: #fcfcfe; color: #161d2b; border: 2px solid #2457d6;"
+            f" border-radius: 3px; padding: 0px; margin: 0px; min-height: 0px;"
             f" font-family: '{family}'; font-size: {pixels}px; font-weight: {weight};"
-            " selection-background-color: #2563eb; selection-color: #ffffff; }"
+            " selection-background-color: #2457d6; selection-color: #f7f9fc; }"
         )
         self.ensurePolished()
         self._left = int(screen_rect.left()) - 4
@@ -229,13 +231,30 @@ class PageCanvas(QWidget):
                 return annot
         return None
 
+    def get_image_at_point(self, point):
+        """Identifica se há uma imagem embutida no ponto clicado."""
+        if not self.viewer.current_page:
+            return None
+        pdf_pt = self.screen_to_pdf_point(point)
+        hits = [
+            info for info in self.viewer.page_images()
+            if info["rect"].contains(pdf_pt)
+        ]
+        # Quando imagens se sobrepõem, escolhe a de menor área (mais específica)
+        return min(hits, default=None, key=lambda info: info["rect"].get_area())
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        # Fundo do canvas ao redor da folha
-        canvas_bg = QColor(15, 23, 42) if self.viewer.is_dark_theme else QColor(226, 232, 240)
+        # Fundo do canvas ao redor da folha conforme o tema ativo
+        if self.viewer.is_dark_theme:
+            canvas_bg = QColor(15, 20, 31)
+        elif self.viewer.page_filter == "sepia":
+            canvas_bg = QColor(229, 220, 200)
+        else:
+            canvas_bg = QColor(227, 231, 240)
         painter.fillRect(self.rect(), canvas_bg)
 
         if not self.pixmap:
@@ -246,17 +265,18 @@ class PageCanvas(QWidget):
         page_y = 20
         page_rect = QRect(page_x, page_y, self.page_size.width(), self.page_size.height())
 
-        # Sombra elegante e pronunciada da folha
-        shadow_color = QColor(0, 0, 0, 80 if self.viewer.is_dark_theme else 35)
-        for i in range(1, 6):
+        # Sombra suave e neutra da folha
+        shadow_color = QColor(8, 12, 20, 68 if self.viewer.is_dark_theme else 26)
+        for i in range(1, 5):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(shadow_color))
             painter.drawRoundedRect(
-                page_rect.adjusted(-i, -i, i + 2, i + 3), 4, 4
+                page_rect.adjusted(-i, -i + 1, i + 1, i + 3), 4, 4
             )
 
-        # Base branca sólida para a folha (garante contraste máximo)
-        painter.fillRect(page_rect, QColor(255, 255, 255))
+        # Base de papel suave (sem branco puro estourado)
+        paper_base = QColor(247, 242, 230) if self.viewer.page_filter == "sepia" else QColor(250, 251, 253)
+        painter.fillRect(page_rect, paper_base)
 
         # Desenhar a página renderizada
         painter.drawPixmap(page_rect, self.pixmap)
@@ -268,7 +288,12 @@ class PageCanvas(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
         # Borda nítida de contorno da folha
-        border_color = QColor(75, 85, 99) if self.viewer.is_dark_theme else QColor(148, 163, 184)
+        if self.viewer.is_dark_theme:
+            border_color = QColor(67, 82, 110)
+        elif self.viewer.page_filter == "sepia":
+            border_color = QColor(168, 149, 120)
+        else:
+            border_color = QColor(173, 185, 205)
         painter.setPen(QPen(border_color, 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(page_rect)
@@ -486,7 +511,23 @@ class PageCanvas(QWidget):
 
             menu.addSeparator()
 
-        # 3. Ações no local clicado
+        # 3. Se clicou em cima de uma imagem embutida
+        clicked_image = None if clicked_annot else self.get_image_at_point(event.pos())
+        if clicked_image:
+            ocr_img_act = menu.addAction("🔎 Converter Imagem em Texto (OCR)...")
+            ocr_img_act.triggered.connect(lambda: self.viewer.ocrImageRequested.emit(clicked_image))
+
+            replace_img_act = menu.addAction("🔄 Substituir esta Imagem...")
+            replace_img_act.triggered.connect(lambda: self._on_replace_image(clicked_image))
+
+            extract_img_act = menu.addAction("💾 Extrair / Guardar Imagem...")
+            extract_img_act.triggered.connect(lambda: self._on_extract_image(clicked_image))
+
+            del_img_act = menu.addAction("🗑️ Remover esta Imagem")
+            del_img_act.triggered.connect(lambda: self._on_delete_image(clicked_image))
+            menu.addSeparator()
+
+        # 4. Ações no local clicado
         line = None if self.viewer.rotation or clicked_annot else self.get_line_at_point(event.pos())
         if line:
             edit_line_act = menu.addAction("✏️ Editar esta Linha de Texto")
@@ -497,6 +538,9 @@ class PageCanvas(QWidget):
 
         insert_img_act = menu.addAction("✒️ Inserir Assinatura / Imagem Aqui...")
         insert_img_act.triggered.connect(lambda: self._on_insert_image_here(pdf_pt))
+
+        ocr_page_act = menu.addAction("🔎 Reconhecer Texto (OCR) nesta Página...")
+        ocr_page_act.triggered.connect(lambda: self.viewer.ocrPageRequested.emit(self.viewer.current_page_idx))
 
         menu.addSeparator()
         zoom_in_action = menu.addAction("➕ Mais Zoom")
@@ -549,10 +593,46 @@ class PageCanvas(QWidget):
     def _on_insert_image_here(self, pdf_pt):
         img_path, _ = QFileDialog.getOpenFileName(
             self, "Selecionar Imagem da Assinatura / Carimbo", "", 
-            "Imagens (*.png *.jpg *.jpeg *.bmp)"
+            "Imagens (*.png *.jpg *.jpeg *.bmp *.webp)"
         )
         if img_path:
             self.viewer.insert_image_at(pdf_pt, img_path)
+
+    def _on_replace_image(self, image_info):
+        img_path, _ = QFileDialog.getOpenFileName(
+            self, "Selecionar Nova Imagem", "",
+            "Imagens (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )
+        if img_path:
+            self.viewer.replace_image_in_rect(image_info["rect"], img_path)
+
+    def _on_extract_image(self, image_info):
+        xref = image_info.get("xref", 0)
+        if not xref:
+            QMessageBox.warning(self, "Aviso", "Esta imagem não possui referência extraível direta.")
+            return
+        extracted = self.viewer.doc.extract_image(xref)
+        ext = extracted.get("ext", "png")
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Guardar Imagem",
+            f"pagina_{self.viewer.current_page_idx + 1}_imagem.{ext}",
+            f"Imagem {ext.upper()} (*.{ext});;Todos os ficheiros (*)",
+        )
+        if dest:
+            with open(dest, "wb") as f:
+                f.write(extracted["image"])
+            self.viewer.statusMessage.emit(f"Imagem extraída para '{os.path.basename(dest)}'.")
+
+    def _on_delete_image(self, image_info):
+        reply = QMessageBox.question(
+            self,
+            "Remover Imagem",
+            "Deseja remover esta imagem da página? (Pode desfazer com Ctrl+Z.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.viewer.delete_image_in_rect(image_info["rect"])
 
     def copy_to_clipboard(self):
         if self.selected_text:
@@ -578,9 +658,12 @@ class PDFViewer(QScrollArea):
     documentModified = pyqtSignal()  # Notifica que o documento foi alterado
     aboutToModify = pyqtSignal()     # Emitido antes de mexer no documento
     documentReplaced = pyqtSignal()  # self.doc passou a ser outro objeto (desfazer/refazer)
+    ocrImageRequested = pyqtSignal(dict)
+    ocrPageRequested = pyqtSignal(int)
 
     MAX_UNDO_STEPS = 50
     MAX_UNDO_BYTES = 300 * 1024 * 1024
+    MAX_CACHE_PAGES = 16
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -599,6 +682,8 @@ class PDFViewer(QScrollArea):
         self.search_matches = []
         self.current_page_match_idx = -1
         self._lines_cache = None
+        self._images_cache = None
+        self._render_cache = OrderedDict()  # (page_idx, zoom, rot, filter, dpr) -> (QPixmap, QSize)
 
         # Histórico: cada entrada guarda o documento completo de um momento
         self._undo_stack = []
@@ -612,7 +697,7 @@ class PDFViewer(QScrollArea):
         self.setWidget(self.canvas)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWidgetResizable(False)
-        self.setStyleSheet("border: none; background-color: #e5e7eb;")
+        self.setStyleSheet("border: none; background-color: #e3e7f0;")
 
     def set_tool(self, tool_name):
         self.canvas.finish_inline_edit()
@@ -621,6 +706,11 @@ class PDFViewer(QScrollArea):
         self.statusMessage.emit(f"Ferramenta ativa: {tool_name}")
         self.canvas.update()
 
+    def clear_render_cache(self):
+        """Limpa o cache LRU de páginas renderizadas (chamar após alterações)."""
+        self._render_cache.clear()
+        self._images_cache = None
+
     def load_document(self, doc):
         self.doc = doc
         self.total_pages = len(doc)
@@ -628,6 +718,7 @@ class PDFViewer(QScrollArea):
         self.rotation = 0
         self.search_matches = []
         self.current_page_match_idx = -1
+        self.clear_render_cache()
 
         self.documentLoaded.emit(self.total_pages)
         self.render_current_page()
@@ -649,6 +740,7 @@ class PDFViewer(QScrollArea):
             raise
 
         self.last_changed_page = page
+        self.clear_render_cache()
         if before is not None:
             self._undo_stack.append(
                 {"label": label, "data": before, "page": page, "state": self._state_id}
@@ -667,6 +759,7 @@ class PDFViewer(QScrollArea):
         old_doc = self.doc
         self.current_page = None
         self._lines_cache = None
+        self.clear_render_cache()
         self.doc = pymupdf.open(stream=data, filetype="pdf")
         self.total_pages = len(self.doc)
         self.current_page_idx = max(0, min(page_idx, self.total_pages - 1))
@@ -738,6 +831,116 @@ class PDFViewer(QScrollArea):
             except Exception:
                 self._lines_cache = []
         return self._lines_cache
+
+    def page_images(self):
+        """Imagens embutidas na página atual (xref, rect, width, height)."""
+        if self._images_cache is None:
+            items = []
+            if self.current_page:
+                try:
+                    for idx, info in enumerate(self.current_page.get_image_info(xrefs=True), start=1):
+                        bbox = info.get("bbox")
+                        if not bbox:
+                            continue
+                        items.append({
+                            "index": idx,
+                            "xref": info.get("xref", 0),
+                            "rect": pymupdf.Rect(bbox),
+                            "width": int(info.get("width", 0)),
+                            "height": int(info.get("height", 0)),
+                        })
+                except Exception:
+                    pass
+            self._images_cache = items
+        return self._images_cache
+
+    def render_page_for_ocr(self, page_idx, pdf_rect=None, dpi=220):
+        """Renderiza uma página (ou região específica) como PNG em memória para OCR."""
+        if not self.doc or page_idx < 0 or page_idx >= self.total_pages:
+            return b"", (0, 0), pymupdf.Rect(0, 0, 0, 0)
+        page = self.doc.load_page(page_idx)
+        target_rect = pymupdf.Rect(pdf_rect) if pdf_rect is not None else page.rect
+        scale = dpi / 72.0
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=target_rect, alpha=False)
+        return pix.tobytes("png"), (pix.width, pix.height), target_rect
+
+    def extract_image_bytes(self, image_info, page_idx=None, dpi=220):
+        """Extrai bytes de uma imagem embutida (ou renderiza a sua região caso sem xref)."""
+        xref = image_info.get("xref", 0)
+        if self.doc and xref:
+            try:
+                extracted = self.doc.extract_image(xref)
+                return (
+                    extracted["image"],
+                    extracted.get("ext", "png"),
+                    (int(extracted.get("width", 0)), int(extracted.get("height", 0))),
+                )
+            except Exception:
+                pass
+        p_idx = self.current_page_idx if page_idx is None else page_idx
+        png_bytes, size, _ = self.render_page_for_ocr(p_idx, pdf_rect=image_info["rect"], dpi=dpi)
+        return png_bytes, "png", size
+
+    def replace_image_in_rect(self, pdf_rect, img_path):
+        """Substitui uma imagem existente no mesmo retângulo (suporta Ctrl+Z)."""
+        if not self.current_page or not os.path.exists(img_path):
+            return False
+        rect = pymupdf.Rect(pdf_rect)
+        try:
+            with self._undoable("substituir imagem"):
+                self.current_page.add_redact_annot(rect, fill=(1, 1, 1))
+                self.current_page.apply_redactions()
+                self.current_page.insert_image(rect, filename=img_path, keep_proportion=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Erro ao Substituir Imagem", f"Não foi possível substituir a imagem:\n{e}")
+            return False
+        self.documentModified.emit()
+        self.render_current_page()
+        self.statusMessage.emit("Imagem substituída com sucesso!")
+        return True
+
+    def delete_image_in_rect(self, pdf_rect):
+        """Remove uma imagem embutida da página atual (suporta Ctrl+Z)."""
+        if not self.current_page:
+            return False
+        rect = pymupdf.Rect(pdf_rect)
+        with self._undoable("remover imagem"):
+            self.current_page.add_redact_annot(rect, fill=(1, 1, 1))
+            self.current_page.apply_redactions()
+        self.documentModified.emit()
+        self.render_current_page()
+        self.statusMessage.emit("Imagem removida!")
+        return True
+
+    def apply_ocr_text_layer(self, page_idx, ocr_result, target_rect, dpi_size=None):
+        """Adiciona uma camada de texto invisível pesquisável (OCR) à página."""
+        if not self.doc or page_idx < 0 or page_idx >= self.total_pages:
+            return 0
+        with self._undoable("aplicar camada OCR", page_idx):
+            page = self.doc.load_page(page_idx)
+            count = apply_ocr_layer_to_page(page, ocr_result, target_rect, dpi_size=dpi_size)
+        self.documentModified.emit()
+        self.render_current_page()
+        self.statusMessage.emit(f"Camada OCR aplicada ({count} linha(s) pesquisável(is)).")
+        return count
+
+    def replace_area_with_ocr_text(self, page_idx, pdf_rect, text, fontsize=11, text_color=(0, 0, 0), fill_color=(1, 1, 1)):
+        """Apaga a imagem da área e insere o texto reconhecido como caixa editável."""
+        if not self.doc or page_idx < 0 or page_idx >= self.total_pages:
+            return False
+        rect = pymupdf.Rect(pdf_rect)
+        with self._undoable("converter imagem em texto (OCR)", page_idx):
+            page = self.doc.load_page(page_idx)
+            page.add_redact_annot(rect, fill=fill_color if fill_color is not None else (1, 1, 1))
+            page.apply_redactions()
+            annot = page.add_freetext_annot(
+                rect, text, fontsize=fontsize, text_color=text_color, fill_color=fill_color
+            )
+            annot.update()
+        self.documentModified.emit()
+        self.render_current_page()
+        self.statusMessage.emit("Área convertida em texto editável!")
+        return True
 
     def edit_line(self, page_idx, line, new_text):
         """CRUD: Update - Altera uma linha do texto original mantendo o estilo"""
@@ -1211,14 +1414,19 @@ class PDFViewer(QScrollArea):
     def set_ui_theme(self, is_dark):
         self.is_dark_theme = is_dark
         if is_dark:
-            self.setStyleSheet("border: none; background-color: #0f172a;")
+            self.setStyleSheet("border: none; background-color: #0f141f;")
+        elif self.page_filter == "sepia":
+            self.setStyleSheet("border: none; background-color: #e5dcc8;")
         else:
-            self.setStyleSheet("border: none; background-color: #e2e8f0;")
+            self.setStyleSheet("border: none; background-color: #e3e7f0;")
         self.canvas.update()
 
     def set_page_filter(self, filter_mode):
         """'normal', 'sepia', 'invert'"""
         self.page_filter = filter_mode
+        if not self.is_dark_theme:
+            bg = "#e5dcc8" if filter_mode == "sepia" else "#e3e7f0"
+            self.setStyleSheet(f"border: none; background-color: {bg};")
         self.render_current_page()
 
     def set_render_mode(self, mode):
@@ -1240,7 +1448,7 @@ class PDFViewer(QScrollArea):
 
         self.canvas.finish_inline_edit()
         self._lines_cache = None
-        self.canvas.hover_line = None
+        self._images_cache = None
         self.current_page = self.doc.load_page(self.current_page_idx)
         self.pdf_page_rect = self.current_page.rect
 
@@ -1255,24 +1463,40 @@ class PDFViewer(QScrollArea):
                 self.zoom = min(vw / self.pdf_page_rect.width, vh / self.pdf_page_rect.height)
 
         dpr = self.devicePixelRatioF() if hasattr(self, 'devicePixelRatioF') else 1.0
-        render_scale = self.zoom * dpr
-
-        matrix = pymupdf.Matrix(render_scale, render_scale).prerotate(self.rotation)
-        pix = self.current_page.get_pixmap(matrix=matrix, alpha=False)
-
-        # Inverte apenas se explicitamente solicitado como filtro noturno da folha
-        if self.page_filter == "invert":
-            pix.invert_irect()
-
-        qimg = QImage(
-            pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
+        cache_key = (
+            self.current_page_idx,
+            round(self.zoom, 4),
+            self.rotation,
+            self.page_filter,
+            round(dpr, 2),
         )
-        qimg.setDevicePixelRatio(dpr)
-        pixmap = QPixmap.fromImage(qimg)
 
-        display_size = QSize(int(self.pdf_page_rect.width * self.zoom), int(self.pdf_page_rect.height * self.zoom))
+        cached = self._render_cache.get(cache_key)
+        if cached is not None:
+            self._render_cache.move_to_end(cache_key)
+            pixmap, display_size = cached
+        else:
+            render_scale = self.zoom * dpr
+            matrix = pymupdf.Matrix(render_scale, render_scale).prerotate(self.rotation)
+            pix = self.current_page.get_pixmap(matrix=matrix, alpha=False)
+
+            if self.page_filter == "invert":
+                pix.invert_irect()
+
+            qimg = QImage(
+                pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
+            ).copy()
+            qimg.setDevicePixelRatio(dpr)
+            pixmap = QPixmap.fromImage(qimg)
+            display_size = QSize(
+                int(self.pdf_page_rect.width * self.zoom),
+                int(self.pdf_page_rect.height * self.zoom),
+            )
+            self._render_cache[cache_key] = (pixmap, display_size)
+            while len(self._render_cache) > self.MAX_CACHE_PAGES:
+                self._render_cache.popitem(last=False)
+
         self.canvas.update_pixmap(pixmap, display_size)
-
         self.pageChanged.emit(self.current_page_idx + 1, self.total_pages)
 
     def wheelEvent(self, event):

@@ -10,7 +10,7 @@ sys.modules['pymupdf.layout'] = None
 import os
 import json
 import pymupdf
-from PyQt6.QtCore import Qt, QUrl, QFileInfo
+from PyQt6.QtCore import Qt, QUrl, QFileInfo, QEvent
 from PyQt6.QtGui import (
     QAction, QActionGroup, QIcon, QKeySequence, QPainter, QImage, QPixmap
 )
@@ -23,8 +23,10 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtPrintSupport import QPrinter, QPrintDialog
 
 from styles import (
-    LIGHT_THEME, DARK_THEME, SEARCH_BAR_STYLE, SEARCH_BAR_DARK_STYLE,
-    get_light_theme, get_dark_theme
+    LIGHT_THEME, DARK_THEME, SEPIA_THEME,
+    SEARCH_BAR_STYLE, SEARCH_BAR_DARK_STYLE, SEARCH_BAR_SEPIA_STYLE,
+    get_light_theme, get_dark_theme, get_sepia_theme,
+    get_theme_stylesheet, get_search_bar_style
 )
 from pdf_viewer import PDFViewer
 from thumbnails import SidebarWidget
@@ -35,6 +37,8 @@ from dialogs import (
     AddTextPageDialog, CreatePdfDialog, MergePdfDialog, merge_files
 )
 from document_tab import DocumentTab, WelcomePlaceholderWidget
+from image_tools_dialog import OcrResultDialog, PageImagesDialog
+from single_instance import SingleInstanceServer, get_server_name, send_to_existing_instance
 
 
 def get_base_dir():
@@ -70,10 +74,11 @@ CONFIG_FILE = os.path.join(get_base_dir(), "config.json")
 
 
 class PDFReaderMainWindow(QMainWindow):
-    def __init__(self, initial_files=None):
+    def __init__(self, initial_files=None, instance_server=None):
         super().__init__()
         self.config = self._load_config()
         self.active_tool_name = "select"
+        self.instance_server = instance_server
 
         self.setWindowTitle("Leitor e Editor de PDF")
         self.resize(1280, 820)
@@ -184,6 +189,7 @@ class PDFReaderMainWindow(QMainWindow):
         self.tab_widget.tabCloseRequested.connect(self.close_tab)
         self.tab_widget.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tab_widget.tabBar().customContextMenuRequested.connect(self._on_tab_bar_context_menu)
+        self.tab_widget.tabBar().installEventFilter(self)
 
         # Botão '+' na barra de abas
         self.btn_new_tab = QToolButton(self.tab_widget)
@@ -337,6 +343,17 @@ class PDFReaderMainWindow(QMainWindow):
         sig_action = QAction("✒️ Inserir Assinatura / Imagem", self)
         sig_action.triggered.connect(lambda: self._set_active_tool("insert_image"))
         edit_menu.addAction(sig_action)
+
+        edit_menu.addSeparator()
+
+        ocr_page_action = QAction("🔎 Reconhecer Texto (OCR) na Página Atual...", self)
+        ocr_page_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        ocr_page_action.triggered.connect(lambda: self.prompt_ocr_page())
+        edit_menu.addAction(ocr_page_action)
+
+        manage_imgs_action = QAction("🖼️ Gerenciar Imagens da Página...", self)
+        manage_imgs_action.triggered.connect(lambda: self.prompt_manage_page_images())
+        edit_menu.addAction(manage_imgs_action)
 
         # Menu Páginas
         pages_menu = menubar.addMenu("&Páginas")
@@ -595,14 +612,19 @@ class PDFReaderMainWindow(QMainWindow):
         toolbar.addAction(btn_zoom_out)
 
         self.combo_zoom = QComboBox()
-        self.combo_zoom.setEditable(False)
-        self.combo_zoom.setFixedWidth(88)
+        self.combo_zoom.setEditable(True)
+        self.combo_zoom.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.combo_zoom.setFixedWidth(96)
         self.combo_zoom.addItems([
-            "50%", "75%", "100%", "125%", "150%", "200%", "300%", 
+            "50%", "75%", "100%", "125%", "150%", "200%", "300%",
             "Ajustar Largura", "Ajustar Página"
         ])
         self.combo_zoom.setCurrentText("100%")
-        self.combo_zoom.currentTextChanged.connect(self._on_combo_zoom_changed)
+        self.combo_zoom.textActivated.connect(self._on_combo_zoom_changed)
+        if self.combo_zoom.lineEdit():
+            self.combo_zoom.lineEdit().returnPressed.connect(
+                lambda: self._on_combo_zoom_changed(self.combo_zoom.currentText())
+            )
         toolbar.addWidget(self.combo_zoom)
 
         btn_zoom_in = QAction("➕", self)
@@ -763,12 +785,22 @@ class PDFReaderMainWindow(QMainWindow):
         act_rot_perm.triggered.connect(self._prompt_rotate_page_perm)
         edit_toolbar.addAction(act_rot_perm)
 
-        edit_toolbar.addSeparator()
-
         act_del_page = QAction("🗑️ Excluir", self)
         act_del_page.setToolTip("Excluir permanentemente a página atual do documento")
         act_del_page.triggered.connect(self._prompt_delete_page)
         edit_toolbar.addAction(act_del_page)
+
+        edit_toolbar.addSeparator()
+
+        self.act_ocr_page = QAction("🔎 OCR", self)
+        self.act_ocr_page.setToolTip("Converter imagem/página digitalizada em texto com OCR (Ctrl+Shift+O)")
+        self.act_ocr_page.triggered.connect(lambda: self.prompt_ocr_page())
+        edit_toolbar.addAction(self.act_ocr_page)
+
+        self.act_manage_images = QAction("🖼️ Imagens", self)
+        self.act_manage_images.setToolTip("Listar, extrair, substituir ou remover imagens embutidas nesta página")
+        self.act_manage_images.triggered.connect(lambda: self.prompt_manage_page_images())
+        edit_toolbar.addAction(self.act_manage_images)
 
     def _set_active_tool(self, tool_name):
         self.active_tool_name = tool_name
@@ -831,6 +863,8 @@ class PDFReaderMainWindow(QMainWindow):
         tab.statusMessage.connect(self._on_tab_status_message)
         tab.documentModified.connect(self._on_tab_document_modified)
         tab.documentReplaced.connect(self._on_tab_document_replaced)
+        tab.viewer.ocrImageRequested.connect(self._on_ocr_image_requested)
+        tab.viewer.ocrPageRequested.connect(self.prompt_ocr_page)
 
         self._apply_theme_to_tab(tab)
         if hasattr(self, 'active_tool_name'):
@@ -864,6 +898,8 @@ class PDFReaderMainWindow(QMainWindow):
         tab.statusMessage.connect(self._on_tab_status_message)
         tab.documentModified.connect(self._on_tab_document_modified)
         tab.documentReplaced.connect(self._on_tab_document_replaced)
+        tab.viewer.ocrImageRequested.connect(self._on_ocr_image_requested)
+        tab.viewer.ocrPageRequested.connect(self.prompt_ocr_page)
 
         self._apply_theme_to_tab(tab)
         if hasattr(self, 'active_tool_name'):
@@ -1156,7 +1192,12 @@ class PDFReaderMainWindow(QMainWindow):
         btn = bar.tabButton(idx, QTabBar.ButtonPosition.RightSide)
         if btn:
             theme_name = self.config.get("theme", "light")
-            icon_file = "close_tab_dark.svg" if theme_name == "dark" else "close_tab_light.svg"
+            icon_map = {
+                "dark": "close_tab_dark.svg",
+                "sepia": "close_tab_sepia.svg",
+                "light": "close_tab_light.svg",
+            }
+            icon_file = icon_map.get(theme_name, "close_tab_light.svg")
             icon_path = get_resource_path(os.path.join("icons", icon_file))
             if os.path.exists(icon_path):
                 btn.setIcon(QIcon(icon_path))
@@ -1191,6 +1232,36 @@ class PDFReaderMainWindow(QMainWindow):
         self.spin_page.setEnabled(enabled)
         self.combo_zoom.setEnabled(enabled)
         self.btn_sidebar.setEnabled(enabled)
+        if hasattr(self, "act_ocr_page"):
+            self.act_ocr_page.setEnabled(enabled)
+        if hasattr(self, "act_manage_images"):
+            self.act_manage_images.setEnabled(enabled)
+
+    def eventFilter(self, obj, event):
+        """Fecha uma aba ao clicar com o botão do meio sobre ela."""
+        if obj is self.tab_widget.tabBar() and event.type() == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.MouseButton.MiddleButton:
+                idx = obj.tabAt(event.position().toPoint())
+                if idx >= 0:
+                    self.close_tab(idx)
+                    return True
+        return super().eventFilter(obj, event)
+
+    def open_external_files(self, file_paths):
+        """Recebe pedidos de outra instância do app e abre cada PDF numa aba."""
+        opened = False
+        for path in file_paths or []:
+            if path and os.path.exists(path) and path.lower().endswith(".pdf"):
+                if self.open_pdf_file(path, switch_to=True):
+                    opened = True
+        # Traz a janela existente para a frente (restaura se estiver minimizada)
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if opened:
+            self.statusBar().showMessage("Ficheiro aberto em aba na janela existente.", 4000)
 
     def closeEvent(self, event):
         for i in range(self.tab_widget.count()):
@@ -1218,6 +1289,9 @@ class PDFReaderMainWindow(QMainWindow):
             tab = self.tab_widget.widget(i)
             if isinstance(tab, DocumentTab):
                 tab.close_tab()
+
+        if self.instance_server:
+            self.instance_server.close()
 
         event.accept()
 
@@ -1396,7 +1470,8 @@ class PDFReaderMainWindow(QMainWindow):
         if not dest_path:
             return
         for i in range(self.tab_widget.count()):
-            open_path = self.tab_widget.widget(i).file_path
+            tab = self.tab_widget.widget(i)
+            open_path = tab.file_path if isinstance(tab, DocumentTab) else None
             if open_path and os.path.normcase(os.path.abspath(open_path)) == os.path.normcase(os.path.abspath(dest_path)):
                 QMessageBox.warning(self, "Arquivo Aberto", "Esse arquivo está aberto numa aba. Escolha outro nome.")
                 return
@@ -1562,10 +1637,76 @@ class PDFReaderMainWindow(QMainWindow):
                 self._sync_ui_after_pages_changed()
 
     def _prompt_delete_page(self):
-        self._prompt_delete_specific_page(self.viewer.current_page_idx)
+        if self.viewer:
+            self._prompt_delete_specific_page(self.viewer.current_page_idx)
 
     def _prompt_rotate_page_perm(self):
-        self._prompt_rotate_specific_page(self.viewer.current_page_idx)
+        if self.viewer:
+            self._prompt_rotate_specific_page(self.viewer.current_page_idx)
+
+    def prompt_ocr_page(self, page_idx=None):
+        """Executa OCR na página atual (ou indicada) e permite aplicar texto pesquisável ou editável."""
+        if not self.doc or not self.viewer or len(self.doc) == 0:
+            QMessageBox.information(self, "Aviso", "Nenhum documento aberto para aplicar OCR.")
+            return
+        target_idx = self.viewer.current_page_idx if page_idx is None else page_idx
+        if target_idx < 0 or target_idx >= len(self.doc):
+            return
+        img_bytes, dpi_size, target_rect = self.viewer.render_page_for_ocr(target_idx, dpi=220)
+        if not img_bytes:
+            return
+        self._run_ocr_dialog(
+            img_bytes, "png", target_idx, target_rect, dpi_size,
+            title=f"OCR — Página {target_idx + 1}",
+        )
+
+    def _on_ocr_image_requested(self, image_info):
+        """Executa OCR numa imagem embutida específica da página atual."""
+        if not self.doc or not self.viewer:
+            return
+        page_idx = self.viewer.current_page_idx
+        img_bytes, ext, size = self.viewer.extract_image_bytes(image_info, page_idx=page_idx)
+        if not img_bytes:
+            return
+        self._run_ocr_dialog(
+            img_bytes, ext, page_idx, image_info["rect"], size,
+            title=f"OCR — Imagem (Página {page_idx + 1})",
+        )
+
+    def _run_ocr_dialog(self, img_bytes, ext, page_idx, target_rect, img_size, title):
+        dlg = OcrResultDialog(img_bytes, ext=ext, title=title, can_replace_area=True, parent=self)
+        if dlg.exec() != OcrResultDialog.DialogCode.Accepted:
+            return
+        text = dlg.get_text()
+        action = dlg.chosen_action
+        if action == "layer" and dlg.ocr_result:
+            self.viewer.apply_ocr_text_layer(page_idx, dlg.ocr_result, target_rect, dpi_size=img_size)
+        elif action == "replace":
+            size, color, fill = dlg.get_style()
+            self.viewer.replace_area_with_ocr_text(page_idx, target_rect, text, size, color, fill)
+        elif action == "new_page":
+            self.viewer.insert_text_page(text=text, title=title, insert_at_idx=page_idx + 1)
+            self._sync_ui_after_pages_changed()
+
+    def prompt_manage_page_images(self, page_idx=None):
+        """Abre o gestor de imagens embutidas da página atual."""
+        if not self.doc or not self.viewer or len(self.doc) == 0:
+            QMessageBox.information(self, "Aviso", "Nenhum documento aberto.")
+            return
+        target_idx = self.viewer.current_page_idx if page_idx is None else page_idx
+        if target_idx < 0 or target_idx >= len(self.doc):
+            return
+        self.viewer.go_to_page(target_idx)
+        dlg = PageImagesDialog(self.doc, target_idx, parent=self)
+        if dlg.exec() != PageImagesDialog.DialogCode.Accepted or not dlg.selected_image:
+            return
+        info = dlg.selected_image
+        if dlg.selected_action == "ocr":
+            self._on_ocr_image_requested(info)
+        elif dlg.selected_action == "replace" and dlg.replacement_path:
+            self.viewer.replace_image_in_rect(info["rect"], dlg.replacement_path)
+        elif dlg.selected_action == "delete":
+            self.viewer.delete_image_in_rect(info["rect"])
 
     def _sync_ui_after_pages_changed(self):
         """Sincroniza os contadores, sidebar e busca após adicionar ou remover páginas"""
@@ -1629,6 +1770,8 @@ class PDFReaderMainWindow(QMainWindow):
         dlg.exec()
 
     def toggle_sidebar(self):
+        if not self.sidebar:
+            return
         is_visible = self.sidebar.isVisible()
         self.sidebar.setVisible(not is_visible)
         self.btn_sidebar.setChecked(not is_visible)
@@ -1648,34 +1791,17 @@ class PDFReaderMainWindow(QMainWindow):
             self.search_bar.show_and_focus()
 
     def _on_search_match_selected(self, page_idx, match_idx_on_page, page_matches):
-        self.viewer.go_to_page(page_idx)
-        self.viewer.set_search_matches(page_matches, match_idx_on_page)
+        if self.viewer:
+            self.viewer.go_to_page(page_idx)
+            self.viewer.set_search_matches(page_matches, match_idx_on_page)
 
     def _on_search_closed(self):
-        self.viewer.set_search_matches([])
-
-    def _on_sidebar_page_selected(self, page_idx):
-        self.viewer.go_to_page(page_idx)
-
-    def _on_viewer_page_changed(self, current_page, total_pages):
-        self.spin_page.blockSignals(True)
-        self.spin_page.setValue(current_page)
-        self.spin_page.blockSignals(False)
-        self.sidebar.highlight_page(current_page - 1)
-
-        if self.current_file_path:
-            if "last_pages" not in self.config:
-                self.config["last_pages"] = {}
-            self.config["last_pages"][self.current_file_path] = current_page - 1
-            self._save_config()
-
-    def _on_viewer_zoom_changed(self, zoom):
-        percent = int(zoom * 100)
-        self.combo_zoom.blockSignals(True)
-        self.combo_zoom.setEditText(f"{percent}%")
-        self.combo_zoom.blockSignals(False)
+        if self.viewer:
+            self.viewer.set_search_matches([])
 
     def _on_combo_zoom_changed(self, text):
+        if not self.viewer:
+            return
         if text == "Ajustar Largura":
             self.viewer.fit_width()
         elif text == "Ajustar Página":
@@ -1693,27 +1819,18 @@ class PDFReaderMainWindow(QMainWindow):
             self._apply_theme(modes[index])
 
     def _apply_theme(self, theme_name):
+        if theme_name not in ("light", "dark", "sepia"):
+            theme_name = "light"
         self.config["theme"] = theme_name
         self._save_config()
 
-        if theme_name == "dark":
-            self.setStyleSheet(get_dark_theme())
-            self.search_bar.setStyleSheet(SEARCH_BAR_DARK_STYLE)
-            self.combo_theme.blockSignals(True)
-            self.combo_theme.setCurrentIndex(1)
-            self.combo_theme.blockSignals(False)
-        elif theme_name == "sepia":
-            self.setStyleSheet(get_light_theme())
-            self.search_bar.setStyleSheet(SEARCH_BAR_STYLE)
-            self.combo_theme.blockSignals(True)
-            self.combo_theme.setCurrentIndex(2)
-            self.combo_theme.blockSignals(False)
-        else:  # light
-            self.setStyleSheet(get_light_theme())
-            self.search_bar.setStyleSheet(SEARCH_BAR_STYLE)
-            self.combo_theme.blockSignals(True)
-            self.combo_theme.setCurrentIndex(0)
-            self.combo_theme.blockSignals(False)
+        self.setStyleSheet(get_theme_stylesheet(theme_name))
+        self.search_bar.setStyleSheet(get_search_bar_style(theme_name))
+
+        idx_map = {"light": 0, "dark": 1, "sepia": 2}
+        self.combo_theme.blockSignals(True)
+        self.combo_theme.setCurrentIndex(idx_map[theme_name])
+        self.combo_theme.blockSignals(False)
 
         # Atualiza todas as abas abertas e seus botões de fechar
         for i in range(self.tab_widget.count()):
@@ -1799,7 +1916,19 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Leitor e Editor de PDF")
     app.setStyle("Fusion")
-    
+
+    initial_files = []
+    if len(sys.argv) > 1:
+        for arg in sys.argv[1:]:
+            cleaned_arg = arg.strip("\"'")
+            if os.path.isfile(cleaned_arg) or cleaned_arg.lower().endswith(".pdf"):
+                initial_files.append(os.path.abspath(cleaned_arg))
+
+    # Instância única: encaminha ficheiros para a janela já aberta em abas
+    server_name = get_server_name()
+    if send_to_existing_instance(initial_files, server_name=server_name):
+        sys.exit(0)
+
     icon_path = get_resource_path("app_icon.ico")
     if os.path.exists(icon_path):
         app_icon = QIcon(icon_path)
@@ -1807,14 +1936,19 @@ def main():
     else:
         app_icon = None
 
-    initial_files = []
-    if len(sys.argv) > 1:
-        for arg in sys.argv[1:]:
-            cleaned_arg = arg.strip('\"\'')
-            if os.path.isfile(cleaned_arg) or cleaned_arg.lower().endswith(".pdf"):
-                initial_files.append(os.path.abspath(cleaned_arg))
-    
-    window = PDFReaderMainWindow(initial_files if initial_files else None)
+    window_holder = []
+    instance_server = SingleInstanceServer(
+        on_files_received=lambda files: window_holder[0].open_external_files(files) if window_holder else None,
+        server_name=server_name,
+        parent=app,
+    )
+    instance_server.start()
+
+    window = PDFReaderMainWindow(
+        initial_files if initial_files else None,
+        instance_server=instance_server,
+    )
+    window_holder.append(window)
     if app_icon:
         window.setWindowIcon(app_icon)
     window.show()

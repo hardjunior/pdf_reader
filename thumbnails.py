@@ -41,7 +41,7 @@ class ThumbnailWorker(QThread):
 
                 qimg = QImage(
                     pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888
-                )
+                ).copy()
                 pixmap = QPixmap.fromImage(qimg)
                 self.thumbnail_ready.emit(page_idx, pixmap)
             except Exception:
@@ -59,6 +59,7 @@ class ThumbnailListWidget(QListWidget):
     importImageRequested = pyqtSignal(int)
     rotatePageRequested = pyqtSignal(int)
     deletePageRequested = pyqtSignal(int)
+    ocrPageRequested = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -109,6 +110,9 @@ class ThumbnailListWidget(QListWidget):
 
         act_rot = menu.addAction(f"↻ Girar Página {page_idx + 1} Permanentemente")
         act_rot.triggered.connect(lambda: self.rotatePageRequested.emit(page_idx))
+
+        act_ocr = menu.addAction(f"🔎 Reconhecer Texto (OCR) na Página {page_idx + 1}...")
+        act_ocr.triggered.connect(lambda: self.ocrPageRequested.emit(page_idx))
 
         act_del = menu.addAction(f"🗑️ Excluir Página {page_idx + 1}")
         act_del.triggered.connect(lambda: self.deletePageRequested.emit(page_idx))
@@ -218,6 +222,7 @@ class SidebarWidget(QWidget):
     importImageRequested = pyqtSignal(int)
     rotatePageRequested = pyqtSignal(int)
     deletePageRequested = pyqtSignal(int)
+    ocrPageRequested = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -235,6 +240,7 @@ class SidebarWidget(QWidget):
         self.thumbnail_list.importImageRequested.connect(self.importImageRequested)
         self.thumbnail_list.rotatePageRequested.connect(self.rotatePageRequested)
         self.thumbnail_list.deletePageRequested.connect(self.deletePageRequested)
+        self.thumbnail_list.ocrPageRequested.connect(self.ocrPageRequested)
 
         self.outline_tree = OutlineTreeWidget()
         self.outline_tree.pageSelected.connect(self.pageSelected)

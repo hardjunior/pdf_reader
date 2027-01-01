@@ -108,11 +108,8 @@ class AboutDialog(QDialog):
 
         h_layout.addStretch()
 
-        badge_ver = QLabel("v2.5 Pro")
-        badge_ver.setStyleSheet(
-            "background-color: #2563eb; color: #ffffff; padding: 5px 12px; "
-            "border-radius: 12px; font-weight: bold; font-size: 12px;"
-        )
+        badge_ver = QLabel("v2.6")
+        badge_ver.setObjectName("statusBadge")
         h_layout.addWidget(badge_ver, alignment=Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(header_frame)
 
@@ -180,9 +177,17 @@ class AboutDialog(QDialog):
             ("⚡ Visualização Fluida, Abas & Miniaturas",
              "Navegação com múltiplas abas independentes, zoom dinâmico contínuo de 20% a 500%, ajuste à "
              "largura ou página inteira, miniaturas geradas em segundo plano e índice estruturado (TOC)."),
+            ("🔎 OCR & Imagens Embutidas",
+             "Converta páginas digitalizadas ou imagens dentro do PDF em texto usando Windows OCR nativo "
+             "(ou Tesseract), torne PDFs pesquisáveis, substitua imagens no mesmo local, extraia para disco "
+             "ou substitua a área por texto editável com fonte e cor personalizadas."),
+            ("🗂️ Instância Única com Múltiplas Abas",
+             "Ao abrir outro ficheiro PDF no Windows, ele é aberto automaticamente numa nova aba da janela "
+             "já ativa (ou foca a aba caso o ficheiro já esteja aberto), com cache LRU de páginas para "
+             "navegação rápida."),
             ("🌙 Modos de Leitura para Conforto Visual",
-             "Alterne instantaneamente entre Modo Claro, Modo Escuro (Noturno de Alto Contraste para "
-             "economia e descanso ocular) e Modo Sépia (conforto de papel impresso para leituras longas)."),
+             "Alterne instantaneamente entre Modo Claro, Modo Escuro e Modo Sépia dedicado — todos "
+             "construídos com neutros matizados e contraste elevado."),
             ("🔍 Busca Textual & Impressão Integrada",
              "Localize termos e palavras instantaneamente com realce visual em tempo real na página e "
              "imprima com seleção completa de páginas e intervalos."),
@@ -299,6 +304,7 @@ class AboutDialog(QDialog):
           <tr><td><kbd>Alt</kbd> + <kbd>6</kbd></td><td>Ativar ferramenta: Editar Texto existente</td></tr>
           <tr><td><kbd>Ctrl</kbd> + <kbd>Z</kbd></td><td>Desfazer a última alteração</td></tr>
           <tr><td><kbd>Ctrl</kbd> + <kbd>Y</kbd></td><td>Refazer a alteração desfeita</td></tr>
+          <tr><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd></td><td>Reconhecer texto (OCR) na página atual</td></tr>
           <tr><td><kbd>Esc</kbd></td><td>Retornar à ferramenta Seleção ou fechar busca</td></tr>
 
           <tr><th colspan='2'>🎨 Modos de Leitura e Ajuda</th></tr>
@@ -327,14 +333,15 @@ class AboutDialog(QDialog):
         grid.setHorizontalSpacing(14)
 
         specs = [
-            ("Motor Gráfico PDF:", "PyMuPDF 2.0+ (MuPDF C Engine 1.28)"),
+            ("Motor Gráfico PDF:", "PyMuPDF (MuPDF C Engine)"),
+            ("Motor OCR:", "Windows.Media.Ocr nativo (fallback: Tesseract)"),
             ("Framework de Interface:", "PyQt6 (Qt 6.6+ GUI Architecture)"),
-            ("Linguagem de Programação:", "Python 3.11 (64-bit)"),
+            ("Linguagem de Programação:", "Python 3.11+ (64-bit)"),
             ("Sistema Operacional:", "Microsoft Windows 10/11"),
-            ("Aceleração de Renderização:", "Multithreaded com suporte a telas High-DPI"),
+            ("Desempenho:", "Cache LRU de páginas + miniaturas em thread"),
             ("Formatos Suportados:", "PDF (.pdf), PNG, JPEG, BMP, WEBP"),
+            ("Instância Única:", "IPC local via QLocalServer / QLocalSocket"),
             ("Criado por:", "hardjunior"),
-            ("Status do Software:", "Totalmente Funcional, Seguro e Livre"),
         ]
 
         for row, (k, v) in enumerate(specs):
